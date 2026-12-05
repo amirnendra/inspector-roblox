@@ -1,7 +1,11 @@
 --[[
-	DRAXX MAP INSPECTOR v2  (read-only)
+	DRAXX MAP INSPECTOR v3.0  (read-only)
 	- Hanya MEMBACA objek yang tereplikasi ke client. Tidak mengubah game,
 	  tidak memanggil remote, tidak menjalankan script apa pun.
+	- Data scan disimpan 1 file per game: DRAXX_Inspector/game_<PlaceId>.ndjson
+	  (otomatis dimuat lagi saat kamu masuk game yang sama, scan lanjut menambah).
+	- Minimize -> muncul dock melayang (info objek baru + tombol SCAN / AUTO / BUKA).
+	- Shortcut keyboard: RightShift = minimize / buka.
 	- Script Viewer: ambil script dari link/clipboard -> hanya ditampilkan &
 	  dianalisis statis (TIDAK PERNAH dijalankan).
 ]]
@@ -10,15 +14,18 @@ local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local UIS = game:GetService("UserInputService")
 local CollectionService = game:GetService("CollectionService")
+local MarketplaceService = game:GetService("MarketplaceService")
 local LP = Players.LocalPlayer
 local PlayerGui = LP:WaitForChild("PlayerGui")
 
-local VERSION = "2.0"
+local VERSION = "3.0"
 local FOLDER = "DRAXX_Inspector"
+local DB_FILE = FOLDER .. "/game_" .. tostring(game.PlaceId) .. ".ndjson"
 local PER_PAGE = 40
 local CODE_PAGE = 150
 local MAX_FETCH = 1500000
 local SEP, DUP = "\1", "\2"
+local DELAYS = { 1, 3, 5, 15, 30, 60 }
 
 ------------------------------------------------------------------ util
 local function safe(fn, default)
@@ -45,6 +52,20 @@ end
 local function fmtV3(v) return string.format("%.2f, %.2f, %.2f", v.X, v.Y, v.Z) end
 local function fmtColor(c)
 	return string.format("#%02X%02X%02X", math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+end
+
+local function fmtN(n)
+	local r = string.reverse(tostring(math.floor(n or 0)))
+	r = string.gsub(r, "(%d%d%d)", "%1,")
+	r = string.reverse(r)
+	r = string.gsub(r, "^,", "")
+	return r
+end
+
+local function fmtK(n)
+	if n >= 1e6 then return string.format("%.1fM", n / 1e6) end
+	if n >= 1e4 then return string.format("%.1fk", n / 1e3) end
+	return fmtN(n)
 end
 
 local function clip(text)
@@ -77,24 +98,33 @@ local CATS = {
 	{ "fx", "FX", Color3.fromRGB(255, 170, 120) },
 	{ "kunci", "KUNCI", Color3.fromRGB(255, 235, 120) },
 }
-local CAT_COLOR = {}
+local CAT_COLOR = { baru = Color3.fromRGB(90, 225, 150) }
 for _, c in ipairs(CATS) do CAT_COLOR[c[1]] = c[3] end
 
--- kata kunci umum (nama objek saja). Cari kata lain lewat kolom pencarian.
 local KEYWORDS = { "rhythm", "note", "beat", "lane", "song", "chart", "music", "patrol", "quest",
 	"shop", "spawn", "boss", "enemy", "mob", "checkpoint", "coin", "reward", "portal", "drop", "hitbox", "zone" }
 
-local records, trees = {}, {}
+local records, recMap, trees = {}, {}, {}
 local counts, tagCounts, environment = {}, {}, {}
-local classOpts, classIdx = { "Semua" }, 1
+local classOpts, classIdx = { "Semua", "BasePart*" }, 1
 local sourceIdx = 1
 local activeTag, page = nil, 1
 local filtered = {}
 local viewMode = "list"
-local scanning, mergeMode, includeNil = false, false, false
-local completeTree, treeDirty = true, true
+local scanning, loading, minimized = false, false, false
+local mergeMode, fastMode, includeNil = true, true, false
+local treeDirty, dirtyUI = true, false
+local openKeys, newKeys = {}, {}
+local newCount, sessionAdded, minAdded, lastAdded = 0, 0, 0, 0
+local scanLiveN, scanLiveNew = 0, 0
 local lastDiff, scanNo, lastScanInfo = nil, 0, "-"
-local dataPlaceId = game.PlaceId
+local gameName = "?"
+local autoOn, autoToken, delayIdx = false, 0, 3
+local restoreAuto = false
+-- penyimpanan
+local pending, needFull, fileReady = {}, false, false
+local saving, saveAgain, warnedNoFS = false, false, false
+local fileLines, lastSaveInfo = 0, "-"
 local gui -- diisi saat membuat UI
 
 local function pathOf(r)
@@ -128,6 +158,23 @@ local function luaPath(r)
 	end
 	if dup then expr = expr .. "  -- ada nama kembar di path ini (lihat #nomor)" end
 	return expr
+end
+
+local function keyLess(a, b) return a.key < b.key end
+
+local function mergeSorted(a, b)
+	local out, i, j, na, nb, n = {}, 1, 1, #a, #b, 0
+	while i <= na and j <= nb do
+		n = n + 1
+		if a[i].key < b[j].key then
+			out[n] = a[i]; i = i + 1
+		else
+			out[n] = b[j]; j = j + 1
+		end
+	end
+	while i <= na do n = n + 1; out[n] = a[i]; i = i + 1 end
+	while j <= nb do n = n + 1; out[n] = b[j]; j = j + 1 end
+	return out
 end
 
 ------------------------------------------------------------------ scan
@@ -215,13 +262,12 @@ local function describe(obj, key, source, depth, nKids)
 			end
 		end
 
-		-- properti ringkas per kelas
 		if isPart then
 			props.Size = fmtV3(obj.Size)
 			props.Position = fmtV3(obj.Position)
 			props.Anchored = obj.Anchored
 			props.CanCollide = obj.CanCollide
-			props.Transparency = obj.Transparency
+			props.Transparency = clean(obj.Transparency)
 			props.Material = obj.Material.Name
 			props.Color = fmtColor(obj.Color)
 			if obj:IsA("MeshPart") then props.MeshId = obj.MeshId end
@@ -243,10 +289,10 @@ local function describe(obj, key, source, depth, nKids)
 			props.Value = clean(obj.Value)
 		elseif class == "ProximityPrompt" then
 			props.ActionText, props.ObjectText = obj.ActionText, obj.ObjectText
-			props.HoldDuration, props.MaxActivationDistance = obj.HoldDuration, obj.MaxActivationDistance
+			props.HoldDuration, props.MaxActivationDistance = clean(obj.HoldDuration), clean(obj.MaxActivationDistance)
 			props.Enabled = obj.Enabled
 		elseif class == "ClickDetector" then
-			props.MaxActivationDistance = obj.MaxActivationDistance
+			props.MaxActivationDistance = clean(obj.MaxActivationDistance)
 		elseif class == "Tool" then
 			props.ToolTip, props.CanBeDropped, props.RequiresHandle = obj.ToolTip, obj.CanBeDropped, obj.RequiresHandle
 		elseif obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
@@ -281,8 +327,9 @@ local function collectEnvironment()
 	return env
 end
 
-local function runScan(onProgress)
-	local out, n = {}, 0
+-- known = tabel key->rec (mode gabung). fast = lewati describe untuk objek yang sudah dikenal.
+local function runScan(onProgress, known, fast)
+	local out, n, newN = {}, 0, 0
 	local lastYield = os.clock()
 	local walkKids
 
@@ -293,9 +340,17 @@ local function runScan(onProgress)
 			if pl and pl ~= LP then return end -- privasi pemain lain
 		end
 		local kids = sortedChildren(obj)
-		out[#out + 1] = describe(obj, key, source, depth, #kids)
+		local old = known and known[key]
+		if old and fast then
+			old.kids = #kids
+		else
+			local rec = describe(obj, key, source, depth, #kids)
+			rec.ts = (old and old.ts) or os.time()
+			out[#out + 1] = rec
+			if not old then newN = newN + 1 end
+		end
 		n = n + 1
-		if n % 250 == 0 then onProgress(n) end
+		if n % 250 == 0 then onProgress(n, newN) end
 		if os.clock() - lastYield > 0.012 then
 			task.wait()
 			lastYield = os.clock()
@@ -313,11 +368,11 @@ local function runScan(onProgress)
 		end
 	end
 
-	local list = {}
-	for _, r in ipairs(ROOTS) do table.insert(list, r) end
-	if includeNil then table.insert(list, "NilInstances") end
+	local rootList = {}
+	for _, r in ipairs(ROOTS) do table.insert(rootList, r) end
+	if includeNil then table.insert(rootList, "NilInstances") end
 
-	for _, rootName in ipairs(list) do
+	for _, rootName in ipairs(rootList) do
 		local kids, cls
 		if rootName == "NilInstances" then
 			kids = {}
@@ -334,12 +389,18 @@ local function runScan(onProgress)
 			end
 		end
 		if kids then
-			out[#out + 1] = { name = rootName, class = cls, key = rootName, source = rootName,
-				depth = 0, kids = #kids, tags = {} }
+			local old = known and known[rootName]
+			if old then
+				old.kids = #kids
+			else
+				out[#out + 1] = { name = rootName, class = cls, key = rootName, source = rootName,
+					depth = 0, kids = #kids, tags = {}, ts = os.time() }
+				newN = newN + 1
+			end
 			walkKids(kids, rootName, rootName, 1)
 		end
 	end
-	return out, collectEnvironment()
+	return out, collectEnvironment(), n, newN
 end
 
 local function rebuildTree()
@@ -363,10 +424,14 @@ local function rebuildTree()
 end
 
 local function reindex()
+	local cur = classOpts[classIdx]
 	counts, tagCounts = {}, {}
 	for _, r in ipairs(records) do
 		counts[r.class] = (counts[r.class] or 0) + 1
-		for _, t in ipairs(r.tags or {}) do tagCounts[t] = (tagCounts[t] or 0) + 1 end
+		local tg = r.tags
+		if tg then
+			for _, t in ipairs(tg) do tagCounts[t] = (tagCounts[t] or 0) + 1 end
+		end
 	end
 	local arr = {}
 	for c, c2 in pairs(counts) do arr[#arr + 1] = { c, c2 } end
@@ -376,48 +441,67 @@ local function reindex()
 	end)
 	classOpts = { "Semua", "BasePart*" }
 	for i = 1, math.min(16, #arr) do classOpts[#classOpts + 1] = arr[i][1] end
-	classIdx = 1
+	classIdx = table.find(classOpts, cur) or 1
 	treeDirty = true
 	trees = {}
 end
 
-local function applyScan(newRecs, env, merge)
-	local prev = {}
-	for _, r in ipairs(records) do prev[r.key] = true end
-	local hadPrev = next(prev) ~= nil
-	local added, removed, newSet = 0, 0, {}
-	for _, r in ipairs(newRecs) do
-		newSet[r.key] = true
-		if not prev[r.key] then added = added + 1 end
-	end
+local function applyScan(newRecs, env, merge, visited)
+	local added, updated, removed = 0, 0, 0
+	local hadPrev = #records > 0
 	if merge then
-		local map = {}
-		for _, r in ipairs(records) do map[r.key] = r end
-		for _, r in ipairs(newRecs) do map[r.key] = r end
-		local all = {}
-		for _, r in pairs(map) do all[#all + 1] = r end
-		table.sort(all, function(a, b) return a.key < b.key end)
-		records = all
-	else
-		for k in pairs(prev) do
-			if not newSet[k] then removed = removed + 1 end
+		local addedList = {}
+		for _, r in ipairs(newRecs) do
+			local old = recMap[r.key]
+			if old then
+				old.name, old.class, old.kids = r.name, r.class, r.kids
+				old.tags, old.props, old.attributes, old.cstags = r.tags, r.props, r.attributes, r.cstags
+				updated = updated + 1
+				pending[#pending + 1] = old
+			else
+				recMap[r.key] = r
+				addedList[#addedList + 1] = r
+				newKeys[r.key] = true
+				newCount = newCount + 1
+				added = added + 1
+				pending[#pending + 1] = r
+			end
 		end
-		records = newRecs
+		if added > 0 then
+			pcall(table.sort, addedList, keyLess)
+			records = mergeSorted(records, addedList)
+		end
+	else
+		local newMap = {}
+		for _, r in ipairs(newRecs) do
+			newMap[r.key] = r
+			if not recMap[r.key] then
+				added = added + 1
+				newKeys[r.key] = true
+				newCount = newCount + 1
+			end
+		end
+		for k in pairs(recMap) do
+			if not newMap[k] then removed = removed + 1 end
+		end
+		records, recMap = newRecs, newMap
+		pending = {}
+		needFull = true
 	end
 	environment = env
-	dataPlaceId = game.PlaceId
-	completeTree = true
 	scanNo = scanNo + 1
-	lastDiff = { added = added, removed = removed, hadPrevious = hadPrev, merged = merge }
-	reindex()
+	lastDiff = { added = added, updated = updated, removed = removed, hadPrevious = hadPrev,
+		merged = merge, visited = visited }
+	if added > 0 or removed > 0 or not hadPrev then reindex() end
+	return lastDiff
 end
 
 ------------------------------------------------------------------ UI base
-local BG = Color3.fromRGB(10, 13, 20)
-local PANEL = Color3.fromRGB(18, 24, 38)
-local PANEL2 = Color3.fromRGB(28, 37, 57)
-local ACCENT = Color3.fromRGB(0, 140, 255)
-local ACCENT2 = Color3.fromRGB(0, 205, 200)
+local BG = Color3.fromRGB(9, 12, 19)
+local PANEL = Color3.fromRGB(17, 23, 36)
+local PANEL2 = Color3.fromRGB(29, 38, 59)
+local ACCENT = Color3.fromRGB(62, 138, 255)
+local ACCENT2 = Color3.fromRGB(0, 214, 190)
 local TEXT = Color3.fromRGB(232, 240, 255)
 local MUTED = Color3.fromRGB(125, 140, 170)
 local OK = Color3.fromRGB(90, 225, 150)
@@ -444,7 +528,7 @@ local function make(class, props, parent, radius)
 		o.BorderSizePixel = 0
 		if radius ~= 0 then
 			local c = Instance.new("UICorner")
-			c.CornerRadius = UDim.new(0, radius or 6)
+			c.CornerRadius = UDim.new(0, radius or 8)
 			c.Parent = o
 		end
 	end
@@ -455,7 +539,7 @@ end
 local function button(text, pos, size, parent, accent)
 	return make("TextButton", { Text = text, Position = pos, Size = size,
 		BackgroundColor3 = accent and ACCENT or PANEL2, TextColor3 = TEXT,
-		Font = Enum.Font.GothamBold, TextSize = 11, AutoButtonColor = true }, parent)
+		Font = Enum.Font.GothamBold, TextSize = 11, AutoButtonColor = true }, parent, 8)
 end
 
 local function label(text, pos, size, parent, color, font, tsize)
@@ -464,10 +548,10 @@ local function label(text, pos, size, parent, color, font, tsize)
 		TextXAlignment = Enum.TextXAlignment.Left, RichText = true }, parent, 0)
 end
 
-local W, H = 520, 352
+local W, H = 540, 372
 local main = make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(W, H), BackgroundColor3 = BG }, gui, 10)
-make("UIStroke", { Color = ACCENT, Thickness = 1.5, Transparency = 0.25 }, main)
+	Size = UDim2.fromOffset(W, H), BackgroundColor3 = BG }, gui, 14)
+make("UIStroke", { Color = ACCENT, Thickness = 1.5, Transparency = 0.3 }, main)
 local scale = make("UIScale", {}, main)
 do
 	local view = workspace.CurrentCamera.ViewportSize
@@ -475,57 +559,101 @@ do
 end
 
 -- header
-local header = make("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = PANEL, Active = true }, main, 10)
+local header = make("Frame", { Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = PANEL, Active = true }, main, 14)
 local line = make("Frame", { Size = UDim2.new(1, 0, 0, 2), Position = UDim2.new(0, 0, 1, -2),
 	BackgroundColor3 = Color3.new(1, 1, 1) }, header, 0)
 make("UIGradient", { Color = ColorSequence.new(ACCENT, ACCENT2) }, line)
-local title = label('  <font color="#008cff"><b>DRAXX</b></font>  MAP INSPECTOR  <font color="#7f8fb0">v' .. VERSION .. "</font>",
-	UDim2.fromOffset(0, 0), UDim2.new(1, -80, 1, -2), header, TEXT, Enum.Font.GothamBold, 13)
-local minimize = button("-", UDim2.new(1, -68, 0, 5), UDim2.fromOffset(28, 24), header)
-local closeX = button("X", UDim2.new(1, -36, 0, 5), UDim2.fromOffset(28, 24), header)
+label('  <font color="#3e8aff"><b>DRAXX</b></font>  MAP INSPECTOR  <font color="#7f8fb0">v' .. VERSION .. "</font>",
+	UDim2.fromOffset(0, 0), UDim2.fromOffset(280, 38), header, TEXT, Enum.Font.GothamBold, 13)
+local gameLbl = label("", UDim2.fromOffset(280, 0), UDim2.new(1, -370, 0, 38), header, MUTED, Enum.Font.Gotham, 10)
+gameLbl.TextXAlignment = Enum.TextXAlignment.Right
+gameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+local minimize = button("_", UDim2.new(1, -70, 0, 7), UDim2.fromOffset(30, 26), header)
+local closeX = button("X", UDim2.new(1, -36, 0, 7), UDim2.fromOffset(30, 26), header)
 closeX.BackgroundColor3 = Color3.fromRGB(150, 45, 60)
 
-local openBtn = button("DRAXX", UDim2.new(0, 10, 0.4, 0), UDim2.fromOffset(62, 32), gui, true)
-openBtn.Visible = false
-minimize.Activated:Connect(function() main.Visible = false; openBtn.Visible = true end)
-openBtn.Activated:Connect(function() main.Visible = true; openBtn.Visible = false end)
-closeX.Activated:Connect(function() gui:Destroy() end)
-
--- drag
-local drag, dragStart, startPos
-header.InputBegan:Connect(function(i)
-	if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
-		drag, dragStart, startPos = i, i.Position, main.Position
-	end
-end)
-local c1 = UIS.InputChanged:Connect(function(i)
-	if drag and (i == drag or i.UserInputType == Enum.UserInputType.MouseMovement
-		or i.UserInputType == Enum.UserInputType.Touch) then
-		local d = i.Position - dragStart
-		main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-	end
-end)
-local c2 = UIS.InputEnded:Connect(function(i)
-	if drag and (i == drag or i.UserInputType == Enum.UserInputType.MouseButton1
-		or i.UserInputType == Enum.UserInputType.Touch) then drag = nil end
-end)
-gui.Destroying:Connect(function() c1:Disconnect(); c2:Disconnect() end)
-
--- footer: progress + status
-local progBg = make("Frame", { Position = UDim2.new(0, 8, 0, 321), Size = UDim2.new(1, -16, 0, 3),
+-- footer
+local progBg = make("Frame", { Position = UDim2.new(0, 8, 0, 336), Size = UDim2.new(1, -16, 0, 3),
 	BackgroundColor3 = PANEL2 }, main, 2)
 local progFill = make("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = ACCENT2 }, progBg, 2)
-local status = label("Siap. Tekan SCAN.", UDim2.fromOffset(10, 326), UDim2.new(1, -20, 0, 22), main, MUTED)
+local status = label("Siap. Tekan SCAN.", UDim2.fromOffset(10, 341), UDim2.new(1, -20, 0, 26), main, MUTED)
 status.TextTruncate = Enum.TextTruncate.AtEnd
+
+-- dock melayang (tampil saat minimize)
+local dock = make("Frame", { Position = UDim2.new(0, 10, 0.4, 0), Size = UDim2.fromOffset(228, 100),
+	BackgroundColor3 = BG, Visible = false, Active = true }, gui, 12)
+make("UIStroke", { Color = ACCENT2, Thickness = 1.5, Transparency = 0.2 }, dock)
+local dockDot = make("Frame", { Position = UDim2.fromOffset(10, 11), Size = UDim2.fromOffset(9, 9),
+	BackgroundColor3 = MUTED }, dock, 5)
+label('<b>DRAXX</b>  <font color="#7f8fb0">INSPECTOR</font>', UDim2.fromOffset(26, 4), UDim2.fromOffset(124, 22),
+	dock, TEXT, Enum.Font.GothamBold, 12)
+local dockOpen = button("BUKA", UDim2.fromOffset(154, 5), UDim2.fromOffset(66, 22), dock, true)
+local dockInfo = label("", UDim2.fromOffset(10, 30), UDim2.fromOffset(210, 32), dock, TEXT, Enum.Font.Gotham, 11)
+dockInfo.TextWrapped = true
+dockInfo.TextYAlignment = Enum.TextYAlignment.Top
+local dockScan = button("SCAN", UDim2.fromOffset(8, 66), UDim2.fromOffset(100, 24), dock)
+local dockAuto = button("AUTO: OFF", UDim2.fromOffset(112, 66), UDim2.fromOffset(108, 24), dock)
+local dockBarBg = make("Frame", { Position = UDim2.fromOffset(8, 94), Size = UDim2.fromOffset(212, 3),
+	BackgroundColor3 = PANEL2 }, dock, 2)
+local dockBar = make("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = ACCENT2 }, dockBarBg, 2)
 
 local function setStatus(text, kind)
 	status.Text = text
 	status.TextColor3 = (kind == "bad" and BAD) or (kind == "ok" and OK) or (kind == "warn" and WARN) or MUTED
 end
-local function setProgress(r) progFill.Size = UDim2.fromScale(math.clamp(r, 0, 1), 1) end
+local function setProgress(r)
+	r = math.clamp(r, 0, 1)
+	progFill.Size = UDim2.fromScale(r, 1)
+	dockBar.Size = UDim2.fromScale(r, 1)
+end
+
+local function updateDock()
+	dockDot.BackgroundColor3 = scanning and WARN or (autoOn and OK or MUTED)
+	dockAuto.Text = autoOn and "AUTO: ON" or "AUTO: OFF"
+	dockAuto.BackgroundColor3 = autoOn and ACCENT2 or PANEL2
+	dockAuto.TextColor3 = autoOn and BG or TEXT
+	dockScan.Text = scanning and "MEMINDAI..." or "SCAN"
+	local shown = minAdded + ((scanning and mergeMode) and scanLiveNew or 0)
+	local l1 = string.format('<b>%s</b> objek   <font color="#5ae196"><b>+%s</b></font> sejak minimize',
+		fmtK(#records), fmtN(shown))
+	local l2
+	if scanning then
+		l2 = string.format('<font color="#ffc350">Memindai %s  (+%s baru)</font>', fmtK(scanLiveN), fmtN(scanLiveNew))
+	elseif autoOn then
+		l2 = string.format("Auto scan ON | #%d | jeda %ds", scanNo, DELAYS[delayIdx])
+	else
+		l2 = string.format("Auto OFF | scan #%d | +%s terakhir", scanNo, fmtN(lastAdded))
+	end
+	dockInfo.Text = l1 .. "\n" .. l2
+end
+
+local function makeDraggable(frame, handle, scaleObj)
+	local dragIn, dragStart, startPos
+	handle.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragIn, dragStart, startPos = i, i.Position, frame.Position
+		end
+	end)
+	local c1 = UIS.InputChanged:Connect(function(i)
+		if dragIn and (i == dragIn or i.UserInputType == Enum.UserInputType.MouseMovement
+			or i.UserInputType == Enum.UserInputType.Touch) then
+			local k = (scaleObj and scaleObj.Scale) or 1
+			local d = i.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X / k,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y / k)
+		end
+	end)
+	local c2 = UIS.InputEnded:Connect(function(i)
+		if dragIn and (i == dragIn or i.UserInputType == Enum.UserInputType.MouseButton1
+			or i.UserInputType == Enum.UserInputType.Touch) then dragIn = nil end
+	end)
+	gui.Destroying:Connect(function() c1:Disconnect(); c2:Disconnect() end)
+end
+makeDraggable(main, header, scale)
+makeDraggable(dock, dock, nil)
 
 -- tabs & pages
-local content = make("Frame", { Position = UDim2.fromOffset(8, 66), Size = UDim2.fromOffset(504, 250),
+local content = make("Frame", { Position = UDim2.fromOffset(8, 76), Size = UDim2.fromOffset(524, 254),
 	BackgroundTransparency = 1 }, main, 0)
 local explore = make("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 }, content, 0)
 local scriptPage = make("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false }, content, 0)
@@ -536,76 +664,106 @@ local navBtns = {}
 local function showPage(idx)
 	for i, p in ipairs(pages) do
 		p.Visible = (i == idx)
-		navBtns[i].BackgroundColor3 = (i == idx) and ACCENT or PANEL2
+		navBtns[i].BackgroundColor3 = (i == idx) and ACCENT or PANEL
 	end
 end
 for i, nm in ipairs(navNames) do
-	navBtns[i] = button(nm, UDim2.fromOffset(8 + (i - 1) * 168, 38), UDim2.fromOffset(164, 24), main)
+	navBtns[i] = button(nm, UDim2.fromOffset(8 + (i - 1) * 176, 45), UDim2.fromOffset(172, 26), main)
 	navBtns[i].Activated:Connect(function() showPage(i) end)
 end
 
 ------------------------------------------------------------------ JELAJAH page
-local search = make("TextBox", { PlaceholderText = "Cari nama / path / class...", Text = "", ClearTextOnFocus = false,
-	Position = UDim2.fromOffset(0, 0), Size = UDim2.fromOffset(196, 26), BackgroundColor3 = PANEL,
+local search = make("TextBox", { PlaceholderText = "Cari (boleh banyak kata)...", Text = "", ClearTextOnFocus = false,
+	Position = UDim2.fromOffset(0, 0), Size = UDim2.fromOffset(206, 28), BackgroundColor3 = PANEL,
 	PlaceholderColor3 = MUTED, TextColor3 = TEXT, Font = Enum.Font.Gotham, TextSize = 11,
-	TextXAlignment = Enum.TextXAlignment.Left }, explore)
-make("UIPadding", { PaddingLeft = UDim.new(0, 8) }, search)
-local classBtn = button("Class: Semua", UDim2.fromOffset(200, 0), UDim2.fromOffset(100, 26), explore)
-local sourceBtn = button("Area: Semua", UDim2.fromOffset(304, 0), UDim2.fromOffset(100, 26), explore)
-local viewBtn = button("TAMPILAN: LIST", UDim2.fromOffset(408, 0), UDim2.fromOffset(96, 26), explore)
+	TextXAlignment = Enum.TextXAlignment.Left }, explore, 8)
+make("UIPadding", { PaddingLeft = UDim.new(0, 9) }, search)
+local classBtn = button("Class: Semua", UDim2.fromOffset(210, 0), UDim2.fromOffset(98, 28), explore)
+local sourceBtn = button("Area: Semua", UDim2.fromOffset(312, 0), UDim2.fromOffset(98, 28), explore)
+local viewBtn = button("TAMPILAN: LIST", UDim2.fromOffset(414, 0), UDim2.fromOffset(104, 28), explore)
 
-local chips = make("ScrollingFrame", { Position = UDim2.fromOffset(0, 30), Size = UDim2.fromOffset(504, 24),
+local chips = make("ScrollingFrame", { Position = UDim2.fromOffset(0, 32), Size = UDim2.fromOffset(524, 24),
 	BackgroundTransparency = 1, ScrollBarThickness = 0, ScrollingDirection = Enum.ScrollingDirection.X,
 	AutomaticCanvasSize = Enum.AutomaticSize.X, CanvasSize = UDim2.new() }, explore, 0)
 make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4),
 	VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder }, chips)
-local chipDefs = { { "all", "SEMUA" } }
+local chipDefs = { { "all", "SEMUA" }, { "baru", "BARU" } }
 for _, c in ipairs(CATS) do table.insert(chipDefs, { c[1], c[2] }) end
 local chipBtns = {}
 for i, d in ipairs(chipDefs) do
-	local b = button(d[2], UDim2.new(), UDim2.fromOffset(92, 22), chips)
+	local b = button(d[2], UDim2.new(), UDim2.fromOffset(98, 22), chips)
 	b.LayoutOrder = i
 	chipBtns[d[1]] = b
 end
 
-local list = make("ScrollingFrame", { Position = UDim2.fromOffset(0, 58), Size = UDim2.fromOffset(504, 146),
+local list = make("ScrollingFrame", { Position = UDim2.fromOffset(0, 60), Size = UDim2.fromOffset(524, 150),
 	BackgroundColor3 = PANEL, ScrollBarThickness = 5, ScrollBarImageColor3 = ACCENT,
-	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new() }, explore)
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new() }, explore, 10)
 make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, list)
 make("UIPadding", { PaddingLeft = UDim.new(0, 3), PaddingTop = UDim.new(0, 3) }, list)
 
-local scanBtn = button("SCAN", UDim2.fromOffset(0, 210), UDim2.fromOffset(108, 32), explore, true)
-local mergeBtn = button("GABUNG: OFF", UDim2.fromOffset(112, 210), UDim2.fromOffset(100, 32), explore)
-local prevBtn = button("<", UDim2.fromOffset(216, 210), UDim2.fromOffset(34, 32), explore)
-local pageLbl = label("1/1", UDim2.fromOffset(250, 210), UDim2.fromOffset(94, 32), explore, MUTED)
+local bar = make("Frame", { Position = UDim2.fromOffset(0, 216), Size = UDim2.fromOffset(524, 36),
+	BackgroundTransparency = 1 }, explore, 0)
+make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4),
+	VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder }, bar)
+local function barBtn(text, w, accent, order)
+	local b = button(text, UDim2.new(), UDim2.fromOffset(w, 32), bar, accent)
+	b.LayoutOrder = order
+	return b
+end
+local scanBtn = barBtn("SCAN", 90, true, 1)
+local autoBtn = barBtn("AUTO: OFF", 100, false, 2)
+local delayBtn = barBtn("JEDA 5s", 64, false, 3)
+local prevBtn = barBtn("<", 30, false, 4)
+local pageLbl = label("1/1", UDim2.new(), UDim2.fromOffset(70, 32), bar, MUTED)
 pageLbl.TextXAlignment = Enum.TextXAlignment.Center
-local nextBtn = button(">", UDim2.fromOffset(344, 210), UDim2.fromOffset(34, 32), explore)
-local sumBtn = button("RINGKASAN", UDim2.fromOffset(382, 210), UDim2.fromOffset(122, 32), explore)
+pageLbl.LayoutOrder = 5
+local nextBtn = barBtn(">", 30, false, 6)
+local sumBtn = barBtn("RINGKASAN", 96, false, 7)
 
 ------------------------------------------------------------------ DATA page
-local infoLbl = label("", UDim2.fromOffset(4, 0), UDim2.fromOffset(496, 124), dataPage, TEXT)
+local infoLbl = label("", UDim2.fromOffset(4, 0), UDim2.fromOffset(516, 122), dataPage, TEXT)
 infoLbl.TextWrapped = true
 infoLbl.TextYAlignment = Enum.TextYAlignment.Top
-local exportAll = button("EXPORT SEMUA", UDim2.fromOffset(0, 130), UDim2.fromOffset(246, 34), dataPage, true)
-local exportFil = button("EXPORT HASIL FILTER", UDim2.fromOffset(258, 130), UDim2.fromOffset(246, 34), dataPage)
-local loadBtn = button("BUKA FILE (berikutnya)", UDim2.fromOffset(0, 170), UDim2.fromOffset(246, 34), dataPage)
-local nilBtn = button("SCAN NIL INSTANCES: OFF", UDim2.fromOffset(258, 170), UDim2.fromOffset(246, 34), dataPage)
-local clearBtn = button("HAPUS DATA SCAN", UDim2.fromOffset(0, 210), UDim2.fromOffset(246, 34), dataPage)
-local fileHint = label("Folder: " .. FOLDER .. "/ (workspace executor)", UDim2.fromOffset(258, 210),
-	UDim2.fromOffset(246, 34), dataPage, MUTED, Enum.Font.Gotham, 10)
+local function dataBtn(text, col, row, accent)
+	return button(text, UDim2.fromOffset(col * 174, 126 + row * 34), UDim2.fromOffset(170, 30), dataPage, accent)
+end
+local saveNowBtn = dataBtn("SIMPAN SEKARANG", 0, 0, true)
+local exportAll = dataBtn("EXPORT SEMUA", 1, 0)
+local exportFil = dataBtn("EXPORT HASIL FILTER", 2, 0)
+local copyPathsBtn = dataBtn("SALIN PATH FILTER", 0, 1)
+local resetNewBtn = dataBtn("RESET PENANDA BARU", 1, 1)
+local clearBtn = dataBtn("HAPUS DATA GAME INI", 2, 1)
+local modeBtn = dataBtn("MODE: GABUNG", 0, 2)
+local fastBtn = dataBtn("SCAN: HANYA BARU", 1, 2)
+local nilBtn = dataBtn("SCAN NIL: OFF", 2, 2)
+local fileHint = label("File otomatis: " .. DB_FILE .. "  (dimuat lagi saat masuk game ini)",
+	UDim2.fromOffset(4, 230), UDim2.fromOffset(516, 22), dataPage, MUTED, Enum.Font.Gotham, 10)
 fileHint.TextWrapped = true
 
+local function syncButtons()
+	delayBtn.Text = "JEDA " .. DELAYS[delayIdx] .. "s"
+	autoBtn.Text = autoOn and "AUTO: ON" or "AUTO: OFF"
+	autoBtn.BackgroundColor3 = autoOn and ACCENT2 or PANEL2
+	autoBtn.TextColor3 = autoOn and BG or TEXT
+	modeBtn.Text = mergeMode and "MODE: GABUNG" or "MODE: GANTI"
+	modeBtn.BackgroundColor3 = mergeMode and PANEL2 or Color3.fromRGB(150, 45, 60)
+	fastBtn.Text = fastMode and "SCAN: HANYA BARU" or "SCAN: PENUH"
+	nilBtn.Text = "SCAN NIL: " .. (includeNil and "ON" or "OFF")
+	updateDock()
+end
+
 ------------------------------------------------------------------ detail overlay
-local detail = make("Frame", { Position = UDim2.fromOffset(8, 66), Size = UDim2.fromOffset(504, 250),
-	BackgroundColor3 = PANEL, Visible = false, Active = true, ZIndex = 20 }, main)
-local detailTitle = label("", UDim2.fromOffset(8, 4), UDim2.fromOffset(250, 24), detail, ACCENT, Enum.Font.GothamBold, 12)
+local detail = make("Frame", { Position = UDim2.fromOffset(8, 76), Size = UDim2.fromOffset(524, 254),
+	BackgroundColor3 = PANEL, Visible = false, Active = true, ZIndex = 20 }, main, 10)
+local detailTitle = label("", UDim2.fromOffset(8, 5), UDim2.fromOffset(266, 24), detail, ACCENT, Enum.Font.GothamBold, 12)
 detailTitle.TextTruncate = Enum.TextTruncate.AtEnd
-local copyJson = button("SALIN JSON", UDim2.fromOffset(262, 4), UDim2.fromOffset(78, 24), detail)
-local copyPath = button("SALIN PATH", UDim2.fromOffset(344, 4), UDim2.fromOffset(78, 24), detail)
-local closeDetail = button("TUTUP", UDim2.fromOffset(426, 4), UDim2.fromOffset(72, 24), detail, true)
-local detailScroll = make("ScrollingFrame", { Position = UDim2.fromOffset(4, 32), Size = UDim2.fromOffset(496, 214),
+local copyJson = button("SALIN JSON", UDim2.fromOffset(278, 5), UDim2.fromOffset(78, 24), detail)
+local copyPath = button("SALIN PATH", UDim2.fromOffset(360, 5), UDim2.fromOffset(78, 24), detail)
+local closeDetail = button("TUTUP", UDim2.fromOffset(442, 5), UDim2.fromOffset(76, 24), detail, true)
+local detailScroll = make("ScrollingFrame", { Position = UDim2.fromOffset(4, 34), Size = UDim2.fromOffset(516, 216),
 	BackgroundColor3 = BG, ScrollBarThickness = 5, ScrollBarImageColor3 = ACCENT,
-	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new() }, detail)
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new() }, detail, 8)
 local detailText = make("TextBox", { Size = UDim2.new(1, -8, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
 	BackgroundTransparency = 1, TextColor3 = TEXT, Font = Enum.Font.Code, TextSize = 11, TextWrapped = true,
 	TextEditable = false, ClearTextOnFocus = false, MultiLine = true, Text = "",
@@ -625,7 +783,7 @@ local function pretty(v, indent)
 	local keys = {}
 	for k in pairs(v) do table.insert(keys, k) end
 	if #keys == 0 then return "{}" end
-	table.sort(keys)
+	table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
 	for _, k in ipairs(keys) do
 		table.insert(out, inner .. HttpService:JSONEncode(tostring(k)) .. ": " .. pretty(v[k], inner))
 	end
@@ -645,7 +803,8 @@ local function showDetail(titleText, value, pathText)
 end
 local function viewRec(r)
 	return { name = r.name, class = r.class, path = pathOf(r), lua = luaPath(r), source = r.source,
-		tags = r.tags, children = r.kids, attributes = r.attributes, collectionTags = r.cstags, props = r.props }
+		tags = r.tags, children = r.kids, attributes = r.attributes, collectionTags = r.cstags, props = r.props,
+		firstSeen = r.ts and os.date("%Y-%m-%d %H:%M:%S", r.ts) or nil, newThisSession = newKeys[r.key] == true }
 end
 closeDetail.Activated:Connect(function() detail.Visible = false end)
 copyJson.Activated:Connect(function()
@@ -658,8 +817,14 @@ copyPath.Activated:Connect(function()
 end)
 
 ------------------------------------------------------------------ filter & render
-local function matches(r, q, qAlt)
-	if activeTag and not table.find(r.tags, activeTag) then return false end
+local function matches(r, terms, alts, nTerms)
+	if activeTag then
+		if activeTag == "baru" then
+			if not newKeys[r.key] then return false end
+		elseif not table.find(r.tags or {}, activeTag) then
+			return false
+		end
+	end
 	local src = SOURCES_ALL[sourceIdx]
 	if src ~= "Semua" and r.source ~= src then return false end
 	local want = classOpts[classIdx]
@@ -670,9 +835,15 @@ local function matches(r, q, qAlt)
 			return false
 		end
 	end
-	if q ~= "" then
+	if nTerms > 0 then
 		local hay = string.lower(r.key or "") .. " " .. string.lower(r.class)
-		if not (string.find(hay, q, 1, true) or string.find(hay, qAlt, 1, true)) then return false end
+		local p = r.props
+		if p then
+			hay = hay .. " " .. string.lower(tostring(p.Text or p.AnimationId or p.SoundId or p.MeshId or p.ActionText or ""))
+		end
+		for i = 1, nTerms do
+			if not (string.find(hay, terms[i], 1, true) or string.find(hay, alts[i], 1, true)) then return false end
+		end
 	end
 	return true
 end
@@ -682,7 +853,7 @@ local function treeRows()
 	local rows = {}
 	local function visit(node, depth)
 		rows[#rows + 1] = { node = node, depth = depth }
-		if node.open then
+		if openKeys[node.rec.key] then
 			for _, child in ipairs(node.kids or {}) do visit(child, depth + 1) end
 		end
 	end
@@ -691,12 +862,12 @@ local function treeRows()
 end
 
 local function updateChips()
-	local total = #records
 	for _, d in ipairs(chipDefs) do
 		local id, name = d[1], d[2]
 		local b = chipBtns[id]
-		local n = (id == "all") and total or (tagCounts[id] or 0)
-		b.Text = name .. " " .. n
+		local n
+		if id == "all" then n = #records elseif id == "baru" then n = newCount else n = tagCounts[id] or 0 end
+		b.Text = name .. " " .. fmtK(n)
 		local active = (id == "all" and activeTag == nil) or id == activeTag
 		b.BackgroundColor3 = active and (CAT_COLOR[id] or ACCENT) or PANEL2
 		b.TextColor3 = active and BG or TEXT
@@ -718,37 +889,39 @@ local function render(keepScroll)
 		local row = make("TextButton", { Text = "", Size = UDim2.new(1, -9, 0, isTree and 26 or 34),
 			BackgroundColor3 = BG, Font = Enum.Font.Gotham, TextSize = 11, RichText = true,
 			TextColor3 = TEXT, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
-			LayoutOrder = i }, list, 5)
+			LayoutOrder = i }, list, 6)
 		make("UIPadding", { PaddingLeft = UDim.new(0, 11), PaddingRight = UDim.new(0, isTree and 36 or 6) }, row)
 		make("Frame", { Size = UDim2.new(0, 3, 1, -8), Position = UDim2.new(0, 3, 0, 4),
 			BackgroundColor3 = CAT_COLOR[(rec.tags or {})[1]] or MUTED }, row, 2)
+		local badge = newKeys[rec.key] and ' <font color="#5ae196"><b>NEW</b></font>' or ""
 		if isTree then
 			local node = item.node
-			local mark = node.kids and (node.open and "[-] " or "[+] ") or "     "
+			local isOpen = openKeys[rec.key]
+			local mark = node.kids and (isOpen and "[-] " or "[+] ") or "     "
 			row.Text = string.rep("   ", math.min(item.depth, 10)) .. mark .. "<b>" .. esc(rec.name)
-				.. '</b> <font color="#7f8fb0">' .. esc(rec.class) .. "</font>"
+				.. '</b> <font color="#7f8fb0">' .. esc(rec.class) .. "</font>" .. badge
 			row.Activated:Connect(function()
 				if node.kids then
-					node.open = not node.open
+					openKeys[rec.key] = (not openKeys[rec.key]) or nil
 					render(true)
 				else
 					showDetail(rec.name, viewRec(rec), luaPath(rec))
 				end
 			end)
 			local info = make("TextButton", { Text = "i", Size = UDim2.fromOffset(28, 20), Position = UDim2.new(1, 30, 0.5, -10),
-				BackgroundColor3 = ACCENT, TextColor3 = TEXT, Font = Enum.Font.GothamBold, TextSize = 11 }, row)
+				BackgroundColor3 = ACCENT, TextColor3 = TEXT, Font = Enum.Font.GothamBold, TextSize = 11 }, row, 6)
 			info.Activated:Connect(function() showDetail(rec.name, viewRec(rec), luaPath(rec)) end)
 		else
 			local p = pathOf(rec)
 			p = string.match(p, "^(.*)%.[^%.]*$") or p
 			row.Text = "<b>" .. esc(rec.name) .. '</b>  <font color="#7f8fb0">' .. esc(rec.class)
-				.. '</font>\n<font color="#5f6f90">' .. esc(p) .. "</font>"
+				.. "</font>" .. badge .. '\n<font color="#5f6f90">' .. esc(p) .. "</font>"
 			row.Activated:Connect(function() showDetail(rec.name, viewRec(rec), luaPath(rec)) end)
 		end
 	end
 	list.CanvasPosition = keepScroll and scroll or Vector2.new()
 	pageLbl.Text = string.format("%d / %d", page, pageCount)
-	setStatus(string.format("%s %d  |  total %d objek", isTree and "Baris tree" or "Hasil", #items, #records))
+	setStatus(string.format("%s %s  |  total %s objek", isTree and "Baris tree" or "Hasil", fmtN(#items), fmtN(#records)))
 end
 
 local function infoText()
@@ -756,39 +929,71 @@ local function infoText()
 	for _ in pairs(counts) do classCount = classCount + 1 end
 	local streaming = environment["Workspace.StreamingEnabled"]
 	local parts = {
-		string.format("<b>Place ID</b> %s   <b>Objek</b> %d   <b>Jenis class</b> %d", tostring(dataPlaceId), #records, classCount),
+		string.format("<b>Game</b> %s   <b>Place</b> %s", esc(gameName), tostring(game.PlaceId)),
+		string.format("<b>Objek</b> %s   <b>Class</b> %d   <b>Baru (sesi ini)</b> %s", fmtN(#records), classCount, fmtN(newCount)),
 		"<b>Scan terakhir</b> " .. lastScanInfo,
+		"<b>File</b> " .. esc(DB_FILE) .. "   <b>Tersimpan</b> " .. lastSaveInfo,
 	}
 	if lastDiff and lastDiff.hadPrevious then
-		parts[#parts + 1] = string.format("<b>Dibanding scan sebelumnya</b>  +%d baru, -%d hilang%s", lastDiff.added,
-			lastDiff.removed, lastDiff.merged and "  (mode GABUNG: data lama dipertahankan)" or "")
+		parts[#parts + 1] = string.format("<b>Dibanding sebelumnya</b>  +%d baru, ~%d diperbarui, -%d hilang%s",
+			lastDiff.added, lastDiff.updated or 0, lastDiff.removed,
+			lastDiff.merged and "  (data lama dipertahankan)" or "")
 	end
 	if streaming == true then
 		parts[#parts + 1] = '<font color="#ffc350">StreamingEnabled AKTIF</font>: client hanya punya objek di sekitar karaktermu. '
-			.. "Jalan keliling map, scan lagi dengan GABUNG: ON supaya hasilnya melengkapi."
+			.. "Jalan keliling map dengan AUTO ON, hasilnya otomatis menumpuk di file."
 	elseif streaming == false then
 		parts[#parts + 1] = "StreamingEnabled mati: seluruh map biasanya sudah ada di client."
 	end
-	parts[#parts + 1] = '<font color="#7f8fb0">Selisih antar scan itu wajar untuk objek dinamis (NPC, efek, proyektil) dan streaming.</font>'
 	return table.concat(parts, "\n")
 end
 
-local function refresh()
-	if scanning then return end
+local function refresh(soft)
+	if loading then return end
 	local q = string.lower(search.Text)
-	local qAlt = string.gsub(q, "%.", SEP)
+	local terms, alts, n = {}, {}, 0
+	for w in string.gmatch(q, "%S+") do
+		n = n + 1
+		terms[n] = w
+		alts[n] = (string.gsub(w, "%.", SEP))
+	end
 	filtered = {}
 	for _, r in ipairs(records) do
-		if matches(r, q, qAlt) then filtered[#filtered + 1] = r end
+		if matches(r, terms, alts, n) then filtered[#filtered + 1] = r end
 	end
-	page = 1
-	detail.Visible = false
+	if not soft then
+		page = 1
+		detail.Visible = false
+	end
+	dirtyUI = false
 	viewBtn.Text = viewMode == "tree" and "TAMPILAN: TREE" or "TAMPILAN: LIST"
 	classBtn.Text = "Class: " .. (classOpts[classIdx] or "Semua")
 	sourceBtn.Text = "Area: " .. SOURCES_ALL[sourceIdx]
 	updateChips()
 	infoLbl.Text = infoText()
-	render()
+	updateDock()
+	render(soft)
+end
+
+local function setMinimized(v)
+	minimized = v
+	main.Visible = not v
+	dock.Visible = v
+	if v then
+		minAdded = 0
+	elseif dirtyUI then
+		refresh(true)
+	end
+	updateDock()
+end
+minimize.Activated:Connect(function() setMinimized(true) end)
+dockOpen.Activated:Connect(function() setMinimized(false) end)
+do
+	local c3 = UIS.InputBegan:Connect(function(i, gp)
+		if gp then return end
+		if i.KeyCode == Enum.KeyCode.RightShift then setMinimized(not minimized) end
+	end)
+	gui.Destroying:Connect(function() c3:Disconnect() end)
 end
 
 for _, d in ipairs(chipDefs) do
@@ -809,13 +1014,7 @@ sourceBtn.Activated:Connect(function()
 	refresh()
 end)
 viewBtn.Activated:Connect(function()
-	if scanning then return end
 	viewMode = viewMode == "tree" and "list" or "tree"
-	if viewMode == "tree" and not completeTree then
-		viewMode = "list"
-		setStatus("Tree butuh data lengkap (scan atau buka file EXPORT SEMUA).", "warn")
-		return
-	end
 	refresh()
 end)
 local searchToken = 0
@@ -826,66 +1025,298 @@ search:GetPropertyChangedSignal("Text"):Connect(function()
 		if mine == searchToken then viewMode = "list"; refresh() end
 	end)
 end)
-prevBtn.Activated:Connect(function() if not scanning then page = page - 1; render() end end)
-nextBtn.Activated:Connect(function() if not scanning then page = page + 1; render() end end)
-mergeBtn.Activated:Connect(function()
+prevBtn.Activated:Connect(function() page = page - 1; render() end)
+nextBtn.Activated:Connect(function() page = page + 1; render() end)
+
+------------------------------------------------------------------ simpan / muat (1 file per game)
+local function metaLine()
+	return HttpService:JSONEncode({ _meta = true, v = VERSION, placeId = game.PlaceId, gameId = game.GameId,
+		name = gameName, scans = scanNo, total = #records, savedAt = os.date("%Y-%m-%d %H:%M:%S"),
+		environment = environment,
+		settings = { auto = autoOn, delay = delayIdx, fast = fastMode } })
+end
+
+local function encodeRec(r)
+	local ok, s = pcall(HttpService.JSONEncode, HttpService, r)
+	return ok and s or nil
+end
+
+local function saveDB(forceFull)
+	if not writefile then
+		if not warnedNoFS then
+			warnedNoFS = true
+			setStatus("Executor tidak mendukung writefile: data tidak bisa disimpan ke file.", "bad")
+		end
+		return
+	end
+	if forceFull then needFull = true end
+	if saving then saveAgain = true; return end
+	if fileReady and appendfile and fileLines > #records * 2 + 5000 then needFull = true end
+	if fileReady and not needFull and #pending == 0 then return end
+	saving = true
+	task.spawn(function()
+		local ok, err = pcall(function()
+			if makefolder and isfolder and not isfolder(FOLDER) then makefolder(FOLDER) end
+			local full = needFull or (not fileReady) or (not appendfile)
+			local batch = pending
+			pending = {}
+			needFull = false
+			if full then
+				local snap = records
+				if appendfile then
+					writefile(DB_FILE, metaLine() .. "\n")
+					fileLines = 1
+					for i = 1, #snap, 1500 do
+						local chunk = {}
+						for j = i, math.min(i + 1499, #snap) do
+							local s = encodeRec(snap[j])
+							if s then chunk[#chunk + 1] = s end
+						end
+						if #chunk > 0 then
+							appendfile(DB_FILE, table.concat(chunk, "\n") .. "\n")
+							fileLines = fileLines + #chunk
+						end
+						task.wait()
+					end
+				else
+					local parts = { metaLine() }
+					for j = 1, #snap do
+						local s = encodeRec(snap[j])
+						if s then parts[#parts + 1] = s end
+						if j % 1500 == 0 then task.wait() end
+					end
+					writefile(DB_FILE, table.concat(parts, "\n") .. "\n")
+					fileLines = #parts
+				end
+			else
+				local nb = #batch
+				for i = 1, math.max(nb, 1), 2000 do
+					local lines = { "" }
+					for j = i, math.min(i + 1999, nb) do
+						local s = encodeRec(batch[j])
+						if s then lines[#lines + 1] = s end
+					end
+					local last = (i + 1999 >= nb)
+					if last then lines[#lines + 1] = metaLine() end
+					appendfile(DB_FILE, table.concat(lines, "\n") .. "\n")
+					fileLines = fileLines + #lines - 1
+					if not last then task.wait() end
+				end
+			end
+		end)
+		saving = false
+		if ok then
+			fileReady = true
+			lastSaveInfo = os.date("%H:%M:%S")
+			infoLbl.Text = infoText()
+		else
+			needFull = true
+			setStatus("Gagal menyimpan: " .. tostring(err), "bad")
+		end
+		if saveAgain then
+			saveAgain = false
+			saveDB()
+		end
+	end)
+end
+
+local function saveMeta()
+	if saving or not (fileReady and appendfile) then return end
+	if pcall(appendfile, DB_FILE, "\n" .. metaLine() .. "\n") then fileLines = fileLines + 1 end
+end
+
+local function loadDB()
+	if not readfile then return false end
+	local raw = safe(function() return readfile(DB_FILE) end)
+	if type(raw) ~= "string" or #raw == 0 then return false end
+	local map, meta, nLines = {}, nil, 0
+	for ln in string.gmatch(raw, "[^\n]+") do
+		nLines = nLines + 1
+		if nLines % 800 == 0 then
+			setStatus("Memuat data tersimpan... " .. fmtN(nLines) .. " baris", "warn")
+			task.wait()
+		end
+		if string.byte(ln, 1) == 123 then
+			local ok, t = pcall(HttpService.JSONDecode, HttpService, ln)
+			if ok and type(t) == "table" then
+				if t._meta then
+					meta = t
+				elseif t.key and t.class and t.name then
+					t.tags = t.tags or {}
+					map[t.key] = t
+				end
+			end
+		end
+	end
+	raw = nil
+	local arr, n = {}, 0
+	for _, r in pairs(map) do n = n + 1; arr[n] = r end
+	pcall(table.sort, arr, keyLess)
+	records, recMap = arr, map
+	fileLines, fileReady = nLines, true
+	if meta then
+		scanNo = tonumber(meta.scans) or 0
+		if type(meta.environment) == "table" then environment = meta.environment end
+		if type(meta.settings) == "table" then
+			local st = meta.settings
+			if type(st.delay) == "number" and DELAYS[st.delay] then delayIdx = st.delay end
+			if type(st.fast) == "boolean" then fastMode = st.fast end
+			restoreAuto = st.auto == true
+		end
+		lastScanInfo = "sesi lama, terakhir tersimpan " .. tostring(meta.savedAt or "?")
+		lastSaveInfo = tostring(meta.savedAt or "?")
+	end
+	if nLines > n * 1.5 + 3000 then needFull = true end -- rapikan file (hapus baris dobel)
+	reindex()
+	return true
+end
+
+------------------------------------------------------------------ kontrol scan (manual + otomatis)
+local function performScan()
+	if scanning or loading then return false end
+	scanning = true
+	scanLiveN, scanLiveNew = 0, 0
+	scanBtn.Text = "MEMINDAI..."
+	updateDock()
+	local t0 = os.clock()
+	local estimate = math.max(#records, 15000)
+	local known = mergeMode and recMap or nil
+	local ok, recs, env, visited = pcall(runScan, function(n, nNew)
+		scanLiveN, scanLiveNew = n, nNew
+		setStatus("Memindai... " .. fmtN(n) .. " objek (+" .. fmtN(nNew) .. " baru)", "warn")
+		setProgress(n / estimate)
+		updateDock()
+	end, known, fastMode)
+	scanning = false
+	scanBtn.Text = "SCAN"
+	if not ok then
+		setProgress(0)
+		updateDock()
+		setStatus("Scan gagal: " .. tostring(recs), "bad")
+		return false
+	end
+	local d = applyScan(recs, env, mergeMode, visited)
+	lastScanInfo = string.format("#%d  %s  (%.1f dtk, %s dikunjungi)", scanNo, os.date("%H:%M:%S"),
+		os.clock() - t0, fmtN(visited or 0))
+	lastAdded = d.added
+	sessionAdded = sessionAdded + d.added
+	if minimized then minAdded = minAdded + d.added end
+	setProgress(1)
+	if main.Visible then refresh(true) else dirtyUI = true end
+	updateDock()
+	local msg = string.format("Scan #%d selesai: %s objek", scanNo, fmtN(#records))
+	if d.hadPrevious then msg = msg .. string.format(" (+%d baru / ~%d update / -%d)", d.added, d.updated, d.removed) end
+	setStatus(msg, "ok")
+	if d.added > 0 or d.updated > 0 or needFull then saveDB() end
+	return true
+end
+
+local function setAuto(v)
+	autoOn = v
+	autoToken = autoToken + 1
+	syncButtons()
+	saveMeta()
+	if not v then return end
+	local my = autoToken
+	task.spawn(function()
+		while autoOn and autoToken == my and gui.Parent do
+			if not scanning and not loading then performScan() end
+			local waited = 0
+			while autoOn and autoToken == my and gui.Parent and waited < DELAYS[delayIdx] do
+				task.wait(0.25)
+				waited = waited + 0.25
+			end
+			task.wait()
+		end
+	end)
+end
+
+scanBtn.Activated:Connect(function() task.spawn(performScan) end)
+dockScan.Activated:Connect(function() task.spawn(performScan) end)
+autoBtn.Activated:Connect(function() setAuto(not autoOn) end)
+dockAuto.Activated:Connect(function() setAuto(not autoOn) end)
+delayBtn.Activated:Connect(function()
+	delayIdx = delayIdx % #DELAYS + 1
+	syncButtons()
+	saveMeta()
+end)
+
+modeBtn.Activated:Connect(function()
 	mergeMode = not mergeMode
-	mergeBtn.Text = mergeMode and "GABUNG: ON" or "GABUNG: OFF"
-	mergeBtn.BackgroundColor3 = mergeMode and ACCENT2 or PANEL2
-	mergeBtn.TextColor3 = mergeMode and BG or TEXT
+	syncButtons()
+	if mergeMode then
+		setStatus("Mode GABUNG: data lama dipertahankan, scan hanya menambah.", "ok")
+	else
+		setStatus("Mode GANTI: scan berikutnya MENIMPA seluruh data & file game ini.", "warn")
+	end
+end)
+fastBtn.Activated:Connect(function()
+	fastMode = not fastMode
+	syncButtons()
+	saveMeta()
+	setStatus(fastMode and "Scan hanya memproses objek baru (cepat, ringan untuk AUTO)."
+		or "Scan penuh: properti semua objek diperbarui (lebih berat).", "ok")
 end)
 nilBtn.Activated:Connect(function()
 	includeNil = not includeNil
-	nilBtn.Text = "SCAN NIL INSTANCES: " .. (includeNil and "ON" or "OFF")
-end)
-
-scanBtn.Activated:Connect(function()
-	if scanning then return end
-	scanning = true
-	scanBtn.Text = "MEMINDAI..."
-	task.spawn(function()
-		local t0 = os.clock()
-		local estimate = math.max(#records, 15000)
-		local ok, recs, env = pcall(runScan, function(n)
-			setStatus("Memindai... " .. n .. " objek", "warn")
-			setProgress(n / estimate)
-		end)
-		scanning = false
-		scanBtn.Text = "SCAN"
-		if ok then
-			applyScan(recs, env, mergeMode)
-			lastScanInfo = string.format("#%d  %s  (%.1f dtk)", scanNo, os.date("%H:%M:%S"), os.clock() - t0)
-			setProgress(1)
-			refresh()
-			local d = lastDiff
-			local msg = string.format("Scan #%d selesai: %d objek", scanNo, #records)
-			if d.hadPrevious then msg = msg .. string.format(" (+%d / -%d vs sebelumnya)", d.added, d.removed) end
-			setStatus(msg, "ok")
-		else
-			setProgress(0)
-			setStatus("Scan gagal: " .. tostring(recs), "bad")
-		end
-	end)
+	syncButtons()
 end)
 
 sumBtn.Activated:Connect(function()
-	if scanning then return end
-	showDetail("Ringkasan", { placeId = dataPlaceId, totalObjects = #records, categoryCounts = tagCounts,
+	showDetail("Ringkasan", { game = gameName, placeId = game.PlaceId, totalObjects = #records,
+		newThisSession = newCount, scanNumber = scanNo, categoryCounts = tagCounts,
 		classCounts = counts, environment = environment, lastDiff = lastDiff })
 end)
+
+saveNowBtn.Activated:Connect(function()
+	if #records == 0 then setStatus("Belum ada data untuk disimpan.", "warn"); return end
+	saveDB(true)
+	setStatus("Menyimpan ulang seluruh data ke " .. DB_FILE .. " ...", "ok")
+end)
+
+resetNewBtn.Activated:Connect(function()
+	newKeys, newCount, sessionAdded, minAdded, lastAdded = {}, 0, 0, 0, 0
+	refresh(true)
+	setStatus("Penanda BARU direset.", "ok")
+end)
+
+local confirmClear = false
 clearBtn.Activated:Connect(function()
 	if scanning then return end
-	records, trees, counts, tagCounts, environment, lastDiff = {}, {}, {}, {}, {}, nil
-	scanNo, lastScanInfo = 0, "-"
+	if not confirmClear then
+		confirmClear = true
+		clearBtn.Text = "YAKIN? KETUK LAGI"
+		task.delay(3, function() confirmClear = false; clearBtn.Text = "HAPUS DATA GAME INI" end)
+		return
+	end
+	confirmClear = false
+	clearBtn.Text = "HAPUS DATA GAME INI"
+	records, recMap, trees, counts, tagCounts, environment, lastDiff = {}, {}, {}, {}, {}, {}, nil
+	newKeys, openKeys, pending = {}, {}, {}
+	newCount, sessionAdded, minAdded, lastAdded, scanNo = 0, 0, 0, 0, 0
+	lastScanInfo, lastSaveInfo, fileLines = "-", "-", 0
+	fileReady, needFull = false, false
+	if delfile and isfile and isfile(DB_FILE) then
+		pcall(delfile, DB_FILE)
+	elseif writefile then
+		pcall(writefile, DB_FILE, "")
+	end
 	reindex()
 	setProgress(0)
 	refresh()
-	setStatus("Data scan dihapus dari memori.", "ok")
+	setStatus("Data game ini dihapus (memori + file).", "ok")
 end)
 
------------------------------------------------------------------- export / load
-local function exportRec(r) return r end
+copyPathsBtn.Activated:Connect(function()
+	if #filtered == 0 then setStatus("Tidak ada hasil filter.", "warn"); return end
+	local lines = {}
+	for i = 1, math.min(#filtered, 1000) do lines[i] = luaPath(filtered[i]) end
+	local ok = clip(table.concat(lines, "\n"))
+	setStatus(ok and ("Disalin " .. #lines .. " path (maks 1000).") or "Executor tidak mendukung clipboard.",
+		ok and "ok" or "bad")
+end)
 
+-- export manual (JSON rapi, terpisah dari file otomatis)
 local function export(items, complete)
 	if scanning then return end
 	if #items == 0 then setStatus("Tidak ada data. Scan dulu.", "warn"); return end
@@ -894,12 +1325,12 @@ local function export(items, complete)
 	task.spawn(function()
 		local ok, err = pcall(function()
 			if makefolder and isfolder and not isfolder(FOLDER) then makefolder(FOLDER) end
-			local base = FOLDER .. "/map_" .. tostring(dataPlaceId) .. "_" .. os.date("%Y%m%d_%H%M%S")
+			local base = FOLDER .. "/map_" .. tostring(game.PlaceId) .. "_" .. os.date("%Y%m%d_%H%M%S")
 			local file = base .. "_database.json"
 			local classCounts = {}
 			for _, r in ipairs(items) do classCounts[r.class] = (classCounts[r.class] or 0) + 1 end
 			local meta = HttpService:JSONEncode({ tool = "DRAXX Map Inspector", version = VERSION,
-				placeId = dataPlaceId, complete = complete, scannedAt = os.date("%Y-%m-%d %H:%M:%S"),
+				placeId = game.PlaceId, name = gameName, complete = complete, scannedAt = os.date("%Y-%m-%d %H:%M:%S"),
 				totalObjects = #items, classCounts = classCounts, environment = environment })
 			meta = string.sub(meta, 1, -2) .. ',"objects":['
 			if appendfile then
@@ -907,7 +1338,8 @@ local function export(items, complete)
 				for i = 1, #items, 2000 do
 					local chunk = {}
 					for j = i, math.min(i + 1999, #items) do
-						chunk[#chunk + 1] = HttpService:JSONEncode(exportRec(items[j]))
+						local s = encodeRec(items[j])
+						if s then chunk[#chunk + 1] = s end
 					end
 					appendfile(file, (i > 1 and "," or "") .. table.concat(chunk, ","))
 					setProgress(i / #items)
@@ -916,7 +1348,10 @@ local function export(items, complete)
 				appendfile(file, "]}")
 			else
 				local all = {}
-				for i, r in ipairs(items) do all[i] = HttpService:JSONEncode(exportRec(r)) end
+				for _, r in ipairs(items) do
+					local s = encodeRec(r)
+					if s then all[#all + 1] = s end
+				end
 				writefile(file, meta .. table.concat(all, ",") .. "]}")
 			end
 			setProgress(1)
@@ -928,74 +1363,33 @@ end
 exportAll.Activated:Connect(function() export(records, true) end)
 exportFil.Activated:Connect(function() export(filtered, false) end)
 
-local fileIdx = 0
-loadBtn.Activated:Connect(function()
-	if scanning then return end
-	if not (listfiles and readfile and isfolder) then setStatus("Executor tidak mendukung baca file.", "bad"); return end
-	task.spawn(function()
-		local ok, err = pcall(function()
-			local files = {}
-			if isfolder(FOLDER) then
-				for _, f in ipairs(listfiles(FOLDER)) do
-					if string.sub(f, -14) == "_database.json" then table.insert(files, f) end
-				end
-			end
-			if #files == 0 then setStatus("Belum ada file tersimpan.", "warn"); return end
-			table.sort(files, function(x, y)
-				return (string.match(x, "(%d+_%d+)_database") or x) > (string.match(y, "(%d+_%d+)_database") or y)
-			end)
-			fileIdx = fileIdx % #files + 1
-			local data = HttpService:JSONDecode(readfile(files[fileIdx]))
-			records = data.objects or {}
-			for _, r in ipairs(records) do -- kompatibel dengan file versi lama
-				r.tags = r.tags or {}
-				if not r.key then
-					local p = string.gsub(r.parent or r.source or "?", "%.", SEP)
-					r.key = p .. SEP .. tostring(r.name)
-					r.props = r.props or (r.size and { Size = r.size, Position = r.position }) or nil
-				end
-			end
-			environment = data.environment or {}
-			dataPlaceId = data.placeId or 0
-			completeTree = data.complete == true
-			lastDiff, lastScanInfo = nil, "dari file " .. tostring(data.scannedAt or "?")
-			reindex()
-			activeTag, sourceIdx, search.Text, viewMode = nil, 1, "", "list"
-			refresh()
-			setStatus(string.format("File %d/%d: %s (%d objek)", fileIdx, #files,
-				string.match(files[fileIdx], "[^/\\]+$") or files[fileIdx], #records), "ok")
-		end)
-		if not ok then setStatus("Gagal buka file: " .. tostring(err), "bad") end
-	end)
-end)
-
 ------------------------------------------------------------------ SCRIPT VIEWER (statis, tidak menjalankan apa pun)
 local urlBox = make("TextBox", { PlaceholderText = "Tempel link script (raw/github/pastebin)...", Text = "",
-	ClearTextOnFocus = false, Position = UDim2.fromOffset(0, 0), Size = UDim2.fromOffset(330, 28),
+	ClearTextOnFocus = false, Position = UDim2.fromOffset(0, 0), Size = UDim2.fromOffset(344, 28),
 	BackgroundColor3 = PANEL, PlaceholderColor3 = MUTED, TextColor3 = TEXT, Font = Enum.Font.Code, TextSize = 11,
-	TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, scriptPage)
+	TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, scriptPage, 8)
 make("UIPadding", { PaddingLeft = UDim.new(0, 8) }, urlBox)
-local fetchBtn = button("AMBIL", UDim2.fromOffset(334, 0), UDim2.fromOffset(80, 28), scriptPage, true)
-local pasteBtn = button("TEMPEL", UDim2.fromOffset(418, 0), UDim2.fromOffset(86, 28), scriptPage)
+local fetchBtn = button("AMBIL", UDim2.fromOffset(348, 0), UDim2.fromOffset(84, 28), scriptPage, true)
+local pasteBtn = button("TEMPEL", UDim2.fromOffset(436, 0), UDim2.fromOffset(88, 28), scriptPage)
 local modeAnalisis = button("ANALISIS", UDim2.fromOffset(0, 32), UDim2.fromOffset(86, 24), scriptPage)
 local modeKode = button("KODE", UDim2.fromOffset(90, 32), UDim2.fromOffset(70, 24), scriptPage)
 local copyRep = button("SALIN", UDim2.fromOffset(164, 32), UDim2.fromOffset(60, 24), scriptPage)
 local scriptInfo = label("Belum ada script.  Hanya dibaca, TIDAK dijalankan.", UDim2.fromOffset(230, 32),
-	UDim2.fromOffset(180, 24), scriptPage, MUTED, Enum.Font.Gotham, 10)
+	UDim2.fromOffset(196, 24), scriptPage, MUTED, Enum.Font.Gotham, 10)
 scriptInfo.TextTruncate = Enum.TextTruncate.AtEnd
-local prevCode = button("<", UDim2.fromOffset(414, 32), UDim2.fromOffset(44, 24), scriptPage)
-local nextCode = button(">", UDim2.fromOffset(460, 32), UDim2.fromOffset(44, 24), scriptPage)
+local prevCode = button("<", UDim2.fromOffset(430, 32), UDim2.fromOffset(44, 24), scriptPage)
+local nextCode = button(">", UDim2.fromOffset(478, 32), UDim2.fromOffset(44, 24), scriptPage)
 
-local codeScroll = make("ScrollingFrame", { Position = UDim2.fromOffset(0, 60), Size = UDim2.fromOffset(504, 190),
+local codeScroll = make("ScrollingFrame", { Position = UDim2.fromOffset(0, 60), Size = UDim2.fromOffset(524, 194),
 	BackgroundColor3 = PANEL, ScrollBarThickness = 5, ScrollBarImageColor3 = ACCENT, Visible = false,
-	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new() }, scriptPage)
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new() }, scriptPage, 10)
 local codeLabel = make("TextLabel", { Size = UDim2.new(1, -8, 0, 0), Position = UDim2.fromOffset(4, 2),
 	AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, TextColor3 = TEXT, Font = Enum.Font.Code,
 	TextSize = 11, TextWrapped = true, Text = "", TextXAlignment = Enum.TextXAlignment.Left,
 	TextYAlignment = Enum.TextYAlignment.Top }, codeScroll, 0)
-local reportScroll = make("ScrollingFrame", { Position = UDim2.fromOffset(0, 60), Size = UDim2.fromOffset(504, 190),
+local reportScroll = make("ScrollingFrame", { Position = UDim2.fromOffset(0, 60), Size = UDim2.fromOffset(524, 194),
 	BackgroundColor3 = PANEL, ScrollBarThickness = 5, ScrollBarImageColor3 = ACCENT,
-	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new() }, scriptPage)
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new() }, scriptPage, 10)
 make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, reportScroll)
 make("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4) }, reportScroll)
 
@@ -1298,7 +1692,7 @@ local function renderReport()
 			AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = onClick and PANEL2 or PANEL,
 			TextColor3 = color or TEXT, Font = Enum.Font.Gotham, TextSize = 11, TextWrapped = true,
 			TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
-			AutoButtonColor = onClick ~= nil, LayoutOrder = order }, reportScroll, 4)
+			AutoButtonColor = onClick ~= nil, LayoutOrder = order }, reportScroll, 6)
 		make("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingTop = UDim.new(0, 3),
 			PaddingBottom = UDim.new(0, 3) }, b)
 		if onClick then b.Activated:Connect(onClick) end
@@ -1312,7 +1706,7 @@ local function renderReport()
 		local s = S.report[id]
 		if s and #s.items > 0 then
 			order = order + 1
-			local h = make("TextLabel", { Text = SEC_TITLE[id], Size = UDim2.new(1, -10, 0, 22), BackgroundTransparency = 1,
+			make("TextLabel", { Text = SEC_TITLE[id], Size = UDim2.new(1, -10, 0, 22), BackgroundTransparency = 1,
 				TextColor3 = ACCENT2, Font = Enum.Font.GothamBold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left,
 				LayoutOrder = order }, reportScroll, 0)
 			for _, it in ipairs(s.items) do
@@ -1427,10 +1821,46 @@ copyRep.Activated:Connect(function()
 	setStatus(clip(reportToText()) and "Laporan disalin. Tempel ke chat AI untuk penjelasan lebih detail." or "Executor tidak mendukung clipboard.", "ok")
 end)
 
------------------------------------------------------------------- start
+------------------------------------------------------------------ tutup & start
+closeX.Activated:Connect(function()
+	autoOn = false
+	autoToken = autoToken + 1
+	saveDB()
+	gui:Destroy()
+end)
+
 setMode("analisis")
 renderReport()
 showPage(1)
 reindex()
+syncButtons()
 refresh()
-setStatus("Siap. Tekan SCAN. (Sentuh area jauh di map lalu scan lagi dengan GABUNG: ON bila map besar)")
+
+task.spawn(function()
+	local info = safe(function() return MarketplaceService:GetProductInfo(game.PlaceId) end)
+	if type(info) == "table" and info.Name then
+		gameName = tostring(info.Name)
+		gameLbl.Text = esc(gameName)
+		if fileReady then needFull = needFull or false end
+	end
+end)
+
+task.spawn(function()
+	loading = true
+	setStatus("Mencari data tersimpan untuk game ini...", "warn")
+	local ok, res = pcall(loadDB)
+	loading = false
+	syncButtons()
+	if ok and res then
+		refresh()
+		setStatus(string.format("Data lama dimuat: %s objek (scan #%d). Scan lagi untuk menambah.", fmtN(#records), scanNo), "ok")
+		if needFull then saveDB() end
+		if restoreAuto then setAuto(true) end
+	elseif not ok then
+		refresh()
+		setStatus("Gagal memuat data lama: " .. tostring(res), "bad")
+	else
+		refresh()
+		setStatus("Belum ada data untuk game ini. Tekan SCAN atau nyalakan AUTO. (RightShift = minimize)")
+	end
+end)
