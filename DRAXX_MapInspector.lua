@@ -66,7 +66,8 @@ end
 
 ------------------------------------------------------------------ data model
 local ROOTS = { "Workspace", "ReplicatedStorage", "ReplicatedFirst", "Lighting", "StarterGui",
-	"StarterPack", "StarterPlayer", "SoundService", "Teams", "MaterialService", "PlayerGui", "Backpack" }
+	"StarterPack", "StarterPlayer", "SoundService", "Teams", "MaterialService", "Chat", "TextChatService",
+	"LocalizationService", "PlayerGui", "Backpack", "PlayerScripts", "Character", "StarterGear" }
 local SOURCES_ALL = { "Semua" }
 for _, r in ipairs(ROOTS) do table.insert(SOURCES_ALL, r) end
 table.insert(SOURCES_ALL, "NilInstances")
@@ -97,11 +98,12 @@ local trees, counts, tagCounts, environment = {}, {}, {}, {}
 local classOpts, classIdx, sourceIdx = { "Semua" }, 1, 1
 local activeTag, page, filtered = nil, 1, {}
 local viewMode, openKeys = "list", {}
-local scanning, loading, autoOn, includeNil = false, false, false, false
+local scanning, loading, autoOn, includeNil = false, false, false, true
 local autoDelay, noGain = 6, 0
 local treeDirty, uiDirty = true, false
 local scanNo, session, sessionNew, miniAdded, lastAdded = 0, 1, 0, 0, 0
-local LIVE = { on = true, key = setmetatable({}, { __mode = "k" }), hook = function() end, stop = function() end, sync = function() end, full = false }
+local LIVE = { on = true, key = setmetatable({}, { __mode = "k" }), hook = function() end, stop = function() end, sync = function() end, full = false, kw = {}, dv = 2, speed = 3,
+	speeds = { { "SANTAI", 0.003 }, { "NORMAL", 0.008 }, { "CEPAT", 0.016 }, { "TURBO", 0.045 } } }
 local scanCount = 0
 local lastScanInfo = "-"
 local fileBytes, dbMsg = 0, ""
@@ -109,6 +111,28 @@ local fileBytes, dbMsg = 0, ""
 -- forward declarations (diisi setelah UI dibuat)
 local gui
 local setStatus, setProgress, toast, refresh, updateHeader, updateMini
+
+LIVE.extra = {
+	Decal = { "Texture", "Face", "Transparency" }, Texture = { "Texture", "Face", "StudsPerTileU", "StudsPerTileV" },
+	Attachment = { "Position", "Visible" }, Weld = { "Part0", "Part1" }, WeldConstraint = { "Part0", "Part1", "Enabled" },
+	Motor6D = { "Part0", "Part1" }, HingeConstraint = { "Attachment0", "Attachment1" },
+	PointLight = { "Brightness", "Range", "Color", "Enabled" }, SpotLight = { "Brightness", "Range", "Angle", "Enabled" },
+	SurfaceLight = { "Brightness", "Range", "Enabled" }, SpecialMesh = { "MeshId", "TextureId", "Scale" },
+	ParticleEmitter = { "Texture", "Rate", "Lifetime", "Enabled" }, Beam = { "Texture", "Enabled" }, Trail = { "Texture", "Enabled" },
+	Sky = { "SkyboxBk", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp", "SkyboxDn" },
+	Atmosphere = { "Density", "Offset", "Color", "Decay", "Glare", "Haze" }, Camera = { "FieldOfView", "CameraType" },
+	Seat = { "Disabled" }, VehicleSeat = { "MaxSpeed", "Disabled" },
+	SpawnLocation = { "Neutral", "TeamColor", "Duration", "Enabled" }, Team = { "TeamColor", "AutoAssignable" },
+	BillboardGui = { "Adornee", "Enabled", "Size" }, SurfaceGui = { "Adornee", "Face", "Enabled" },
+	ScreenGui = { "Enabled", "DisplayOrder", "ResetOnSpawn" }, SurfaceAppearance = { "ColorMap", "NormalMap" },
+	Shirt = { "ShirtTemplate" }, Pants = { "PantsTemplate" }, Accessory = { "AccessoryType" },
+	Fire = { "Heat", "Size", "Enabled" }, Smoke = { "Size", "Enabled" }, Highlight = { "Enabled", "FillColor" },
+	ForceField = { "Visible" }, SoundGroup = { "Volume" }, Script = { "Disabled", "RunContext" },
+	LocalScript = { "Disabled" }, ModuleScript = {}, Folder = {}, Humanoid = { "JumpPower", "JumpHeight", "HipHeight" },
+	Tool = { "Grip" }, BloomEffect = { "Intensity", "Size" }, ColorCorrectionEffect = { "Brightness", "Contrast", "Saturation" },
+	DepthOfFieldEffect = { "FocusDistance", "InFocusRadius" }, SunRaysEffect = { "Intensity", "Spread" },
+}
+LIVE.getprop = function(o, n) return o[n] end
 
 local function pathOf(r)
 	local p = string.gsub(r.key or "", SEP, ".")
@@ -158,13 +182,13 @@ end
 local function getRoot(name)
 	if name == "PlayerGui" then return PlayerGui end
 	if name == "Backpack" then return LP:FindFirstChildOfClass("Backpack") end
+	if name == "PlayerScripts" then return LP:FindFirstChild("PlayerScripts") end
+	if name == "StarterGear" then return LP:FindFirstChild("StarterGear") end
+	if name == "Character" then return LP.Character end
 	return safe(function() return game:GetService(name) end)
 end
 
-local function describe(obj, key, source, depth, nKids)
-	local rec = { name = obj.Name, class = obj.ClassName, key = key, source = source,
-		depth = depth, kids = nKids, tags = {} }
-	pcall(function()
+local function fill(obj, rec, source)
 		local tags, props, class = rec.tags, {}, rec.class
 
 		local attrs = obj:GetAttributes()
@@ -210,13 +234,18 @@ local function describe(obj, key, source, depth, nKids)
 			or class == "Highlight" or class == "Explosion" then
 			tags[#tags + 1] = "fx"
 		end
-		local lname = string.lower(rec.name)
-		for _, kw in ipairs(KEYWORDS) do
-			if string.find(lname, kw, 1, true) then
-				tags[#tags + 1] = "kunci"
-				props.Keyword = kw
-				break
+		local kw = LIVE.kw[rec.name]
+		if kw == nil then
+			kw = false
+			local lname = string.lower(rec.name)
+			for _, k in ipairs(KEYWORDS) do
+				if string.find(lname, k, 1, true) then kw = k; break end
 			end
+			LIVE.kw[rec.name] = kw
+		end
+		if kw then
+			tags[#tags + 1] = "kunci"
+			props.Keyword = kw
 		end
 
 		if isPart then
@@ -259,8 +288,26 @@ local function describe(obj, key, source, depth, nKids)
 			props.Visible = obj.Visible
 		end
 
+		if isModel then
+			local okp, pv = pcall(obj.GetPivot, obj)
+			if okp then props.Pivot = fmtV3(pv.Position) end
+		end
+		local extra = LIVE.extra[class]
+		if extra then
+			for _, pn in ipairs(extra) do
+				local okv, v = pcall(LIVE.getprop, obj, pn)
+				if okv and v ~= nil then
+					if typeof(v) == "Instance" then props[pn] = v:GetFullName() else props[pn] = clean(v) end
+				end
+			end
+		end
 		if next(props) then rec.props = props end
-	end)
+end
+
+local function describe(obj, key, source, depth, nKids)
+	local rec = { name = obj.Name, class = obj.ClassName, key = key, source = source,
+		depth = depth, kids = nKids, tags = {}, v = LIVE.dv }
+	pcall(fill, obj, rec, source)
 	return rec
 end
 
@@ -286,6 +333,7 @@ end
 
 local function runScan(onProgress, budget)
 	local out, n = {}, 0
+	local upgraded = {}
 	local lastYield = os.clock()
 	local walkKids
 
@@ -299,13 +347,19 @@ local function runScan(onProgress, budget)
 		local ok, kids = pcall(obj.GetChildren, obj)
 		if not ok then kids = {} end
 		-- objek yang sudah ada di database TIDAK dibaca ulang (hemat CPU)
-		if not index[key] then
+		local known = index[key]
+		if not known then
 			out[#out + 1] = describe(obj, key, source, depth, #kids)
+		elseif known.v ~= LIVE.dv then
+			local nr = describe(obj, key, source, depth, #kids) -- upgrade sekali ke format terbaru
+			known.name, known.class, known.kids, known.tags = nr.name, nr.class, nr.kids, nr.tags
+			known.props, known.attributes, known.cstags, known.v = nr.props, nr.attributes, nr.cstags, nr.v
+			upgraded[#upgraded + 1] = known
 		end
 		n = n + 1
 		if n % 500 == 0 then onProgress(n) end
 		local b = budget
-		if lastDt > 0.034 then b = budget * 0.4 end -- FPS turun -> kerja lebih pelan
+		if lastDt > 0.07 then b = budget * 0.5 end -- FPS sangat rendah -> kerja lebih pelan
 		if os.clock() - lastYield > b then
 			task.wait()
 			lastYield = os.clock()
@@ -365,7 +419,7 @@ local function runScan(onProgress, budget)
 			walkKids(kids, rootName, rootName, 1)
 		end
 	end
-	return out, collectEnvironment()
+	return out, collectEnvironment(), upgraded
 end
 
 ------------------------------------------------------------------ database per game (append-only, JSON per baris)
@@ -523,7 +577,7 @@ local function reindex()
 	treeDirty = true
 end
 
-local function applyScan(newRecs, env, live)
+local function applyScan(newRecs, env, live, upgraded)
 	local adds = {}
 	for _, nr in ipairs(newRecs) do
 		if not index[nr.key] then
@@ -567,6 +621,11 @@ local function applyScan(newRecs, env, live)
 		treeDirty = true
 		flushDB()
 	end
+	if upgraded and #upgraded > 0 then
+		for _, r in ipairs(upgraded) do pending[#pending + 1] = r end
+		flushDB()
+		reindex()
+	end
 	if not live then
 		environment = env
 		scanNo = scanNo + 1
@@ -580,7 +639,9 @@ end
 do -- BLOCK
 	local ROOT_SET = {}
 	for _, r in ipairs(ROOTS) do
-		if r ~= "PlayerGui" and r ~= "Backpack" then ROOT_SET[r] = true end
+		if r ~= "PlayerGui" and r ~= "Backpack" and r ~= "PlayerScripts" and r ~= "Character" and r ~= "StarterGear" then
+			ROOT_SET[r] = true
+		end
 	end
 	local qi, qt, qh = {}, {}, 1
 	local conns, slots = {}, {}
@@ -1807,8 +1868,8 @@ local function doScan()
 	miniScan.Text = "..."
 	local t0 = os.clock()
 	local estimate = math.max(#records, 15000)
-	local budget = (autoOn and not main.Visible) and 0.003 or 0.004
-	local ok, recs, env = pcall(runScan, function(n)
+	local budget = 0.012
+	local ok, recs, env, upg = pcall(runScan, function(n)
 		scanCount = n
 		setStatus("Memindai... " .. fmtNum(n) .. " objek", "warn")
 		setProgress(n / estimate)
@@ -1821,7 +1882,7 @@ local function doScan()
 	setProgress(0)
 	miniProg.Size = UDim2.fromScale(0, 1)
 	if ok then
-		local added = applyScan(recs, env)
+		local added = applyScan(recs, env, false, upg)
 		LIVE.full = true
 		lastScanInfo = string.format("#%d  %s  (%.1f dtk, +%d baru)", scanNo, os.date("%H:%M:%S"), os.clock() - t0, added)
 		if added == 0 then noGain = noGain + 1 else noGain = 0 end
@@ -1932,7 +1993,8 @@ do -- BLOCK
 local saveBtn = button("SIMPAN PENUH (PADATKAN)", UDim2.fromOffset(0, 134), UDim2.fromOffset(270, 34), dataPage, true)
 local copyListBtn = button("SALIN PATH HASIL FILTER", UDim2.fromOffset(274, 134), UDim2.fromOffset(270, 34), dataPage)
 local exportFil = button("EXPORT HASIL FILTER (FILE)", UDim2.fromOffset(0, 172), UDim2.fromOffset(270, 34), dataPage)
-local nilBtn = button("SCAN NIL INSTANCES: OFF", UDim2.fromOffset(274, 172), UDim2.fromOffset(270, 34), dataPage)
+local nilBtn = button("SCAN NIL INSTANCES: ON", UDim2.fromOffset(274, 172), UDim2.fromOffset(270, 34), dataPage)
+styleToggle(nilBtn, includeNil, "SCAN NIL INSTANCES: ON")
 local resetBtn = button("RESET DATABASE GAME INI", UDim2.fromOffset(0, 210), UDim2.fromOffset(270, 34), dataPage)
 resetBtn.BackgroundColor3 = Color3.fromRGB(95, 38, 52)
 local liveBtn = button("", UDim2.fromOffset(274, 210), UDim2.fromOffset(270, 34), dataPage)
