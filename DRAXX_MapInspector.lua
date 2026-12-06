@@ -13,16 +13,19 @@ local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local UIS = game:GetService("UserInputService")
 local CollectionService = game:GetService("CollectionService")
+local RunService = game:GetService("RunService")
+local lastDt = 0.016
+local hbConn = RunService.Heartbeat:Connect(function(dt) lastDt = dt end)
 local LP = Players.LocalPlayer
 local PlayerGui = LP:WaitForChild("PlayerGui")
 
-local VERSION = "3.0"
+local VERSION = "3.1"
 local FOLDER = "DRAXX_Inspector"
 local GAME_KEY = tostring((game.GameId ~= 0) and game.GameId or game.PlaceId)
 local DB_FILE = FOLDER .. "/game_" .. GAME_KEY .. ".jsonl"
 local PER_PAGE = 40
 local SEP, DUP = "\1", "\2"
-local DELAYS = { 0, 3, 10, 30 }
+local DELAYS = { 0, 3, 6, 10, 30 }
 
 ------------------------------------------------------------------ util
 local function safe(fn, default)
@@ -95,9 +98,10 @@ local classOpts, classIdx, sourceIdx = { "Semua" }, 1, 1
 local activeTag, page, filtered = nil, 1, {}
 local viewMode, openKeys = "list", {}
 local scanning, loading, autoOn, includeNil = false, false, false, false
-local autoDelay, noGain = 3, 0
+local autoDelay, noGain = 6, 0
 local treeDirty, uiDirty = true, false
 local scanNo, session, sessionNew, miniAdded, lastAdded = 0, 1, 0, 0, 0
+local LIVE = { on = true, key = setmetatable({}, { __mode = "k" }), hook = function() end, stop = function() end, sync = function() end, full = false }
 local scanCount = 0
 local lastScanInfo = "-"
 local fileBytes, dbMsg = 0, ""
@@ -149,12 +153,6 @@ local function lessInst(a, b)
 		return pa.Z < pb.Z
 	end
 	return false
-end
-
-local function sortedChildren(obj)
-	local list = safe(function() return obj:GetChildren() end, {})
-	pcall(table.sort, list, lessInst)
-	return list
 end
 
 local function getRoot(name)
@@ -293,28 +291,50 @@ local function runScan(onProgress, budget)
 
 	local function walk(obj, key, source, depth)
 		if obj == gui then return end
-		if obj:IsA("Model") then
+		local cn = obj.ClassName
+		if cn == "Model" or cn == "Actor" then
 			local pl = Players:GetPlayerFromCharacter(obj)
 			if pl and pl ~= LP then return end -- privasi pemain lain
 		end
-		local kids = sortedChildren(obj)
-		out[#out + 1] = describe(obj, key, source, depth, #kids)
+		local ok, kids = pcall(obj.GetChildren, obj)
+		if not ok then kids = {} end
+		-- objek yang sudah ada di database TIDAK dibaca ulang (hemat CPU)
+		if not index[key] then
+			out[#out + 1] = describe(obj, key, source, depth, #kids)
+		end
 		n = n + 1
-		if n % 250 == 0 then onProgress(n) end
-		if os.clock() - lastYield > budget then
+		if n % 500 == 0 then onProgress(n) end
+		local b = budget
+		if lastDt > 0.034 then b = budget * 0.4 end -- FPS turun -> kerja lebih pelan
+		if os.clock() - lastYield > b then
 			task.wait()
 			lastYield = os.clock()
 		end
-		if depth < 200 then walkKids(kids, key, source, depth + 1) end
+		if depth < 200 and #kids > 0 then walkKids(kids, key, source, depth + 1) end
 	end
 
 	function walkKids(kids, parentKey, source, depth)
-		local seen = {}
-		for _, ch in ipairs(kids) do
+		local names, dup = {}, false
+		for i = 1, #kids do
+			local nm = kids[i].Name
+			if names[nm] then dup = true; break end
+			names[nm] = true
+		end
+		local seen
+		if dup then
+			pcall(table.sort, kids, lessInst) -- urutan tetap hanya perlu bila ada nama kembar
+			seen = {}
+		end
+		for i = 1, #kids do
+			local ch = kids[i]
 			local nm = ch.Name
-			local c = (seen[nm] or 0) + 1
-			seen[nm] = c
-			walk(ch, parentKey .. SEP .. (c == 1 and nm or (nm .. DUP .. c)), source, depth)
+			local seg = nm
+			if dup then
+				local c = (seen[nm] or 0) + 1
+				seen[nm] = c
+				if c > 1 then seg = nm .. DUP .. c end
+			end
+			walk(ch, parentKey .. SEP .. seg, source, depth)
 		end
 	end
 
@@ -329,18 +349,19 @@ local function runScan(onProgress, budget)
 			for _, i in ipairs(safe(function() return getnilinstances() end, {})) do
 				if typeof(i) == "Instance" then kids[#kids + 1] = i end
 			end
-			pcall(table.sort, kids, lessInst)
 			cls = "NilInstances"
 		else
 			local root = getRoot(rootName)
 			if root then
-				kids = sortedChildren(root)
+				kids = safe(function() return root:GetChildren() end, {})
 				cls = root.ClassName
 			end
 		end
 		if kids then
-			out[#out + 1] = { name = rootName, class = cls, key = rootName, source = rootName,
-				depth = 0, kids = #kids, tags = {} }
+			if not index[rootName] then
+				out[#out + 1] = { name = rootName, class = cls, key = rootName, source = rootName,
+					depth = 0, kids = #kids, tags = {} }
+			end
 			walkKids(kids, rootName, rootName, 1)
 		end
 	end
@@ -353,7 +374,7 @@ local pending, dbBusy, fullDirty = {}, false, false
 
 local function metaLine()
 	return HttpService:JSONEncode({ _meta = true, session = session, game = GAME_KEY, name = game.Name,
-		autoDelay = autoDelay, t = os.time() })
+		autoDelay = autoDelay, ver = VERSION, t = os.time() })
 end
 
 local function flushDB()
@@ -370,9 +391,9 @@ local function flushDB()
 			while #pending > 0 do
 				local batch = pending
 				pending = {}
-				for i = 1, #batch, 1000 do
+				for i = 1, #batch, 100 do
 					local parts = {}
-					for j = i, math.min(i + 999, #batch) do
+					for j = i, math.min(i + 99, #batch) do
 						local x = batch[j]
 						parts[#parts + 1] = type(x) == "string" and x or HttpService:JSONEncode(x)
 					end
@@ -397,15 +418,15 @@ local function compactDB(done)
 	dbBusy = true
 	task.spawn(function()
 		local ok, err = pcall(function()
-			local snapshot = records
+			local snapshot = table.move(records, 1, #records, 1, {})
 			pending = {}
 			local head = metaLine() .. "\n"
 			local bytes = #head
 			local all = {}
 			if appendfile then writefile(DB_FILE, head) end
-			for i = 1, #snapshot, 1000 do
+			for i = 1, #snapshot, 100 do
 				local parts = {}
-				for j = i, math.min(i + 999, #snapshot) do parts[#parts + 1] = HttpService:JSONEncode(snapshot[j]) end
+				for j = i, math.min(i + 99, #snapshot) do parts[#parts + 1] = HttpService:JSONEncode(snapshot[j]) end
 				local s = table.concat(parts, "\n") .. "\n"
 				bytes = bytes + #s
 				if appendfile then appendfile(DB_FILE, s) else all[#all + 1] = s end
@@ -441,6 +462,7 @@ local function loadDB(onProgress)
 	local content = readfile(DB_FILE)
 	fileBytes = #content
 	local map, lines, bad, meta = {}, 0, 0, nil
+	local tSlice = os.clock()
 	for line in string.gmatch(content, "[^\n]+") do
 		lines = lines + 1
 		local ok, obj = pcall(HttpService.JSONDecode, HttpService, line)
@@ -456,7 +478,11 @@ local function loadDB(onProgress)
 		else
 			bad = bad + 1
 		end
-		if lines % 600 == 0 then onProgress(lines); task.wait() end
+		if os.clock() - tSlice > 0.004 then
+			onProgress(lines)
+			task.wait()
+			tSlice = os.clock()
+		end
 	end
 	content = nil
 	local arr = {}
@@ -465,22 +491,15 @@ local function loadDB(onProgress)
 	records, index = arr, map
 	if meta then
 		session = (tonumber(meta.session) or 0) + 1
-		if tonumber(meta.autoDelay) then autoDelay = tonumber(meta.autoDelay) end
+		if meta.ver == VERSION and tonumber(meta.autoDelay) then autoDelay = tonumber(meta.autoDelay) end
 	end
 	if lines > #arr * 1.5 + 2000 or bad > 0 then fullDirty = true end
 	return #arr
 end
 
 ------------------------------------------------------------------ merge hasil scan ke database
-local function reindex()
+local function rebuildClassOpts()
 	local prevClass = classOpts[classIdx]
-	counts, tagCounts = {}, {}
-	for _, r in ipairs(records) do
-		counts[r.class] = (counts[r.class] or 0) + 1
-		for _, t in ipairs(r.tags or {}) do tagCounts[t] = (tagCounts[t] or 0) + 1 end
-		if r.s == session then tagCounts.new = (tagCounts.new or 0) + 1 end
-		if r.pin then tagCounts.pin = (tagCounts.pin or 0) + 1 end
-	end
 	local arr = {}
 	for c, n in pairs(counts) do arr[#arr + 1] = { c, n } end
 	table.sort(arr, function(a, b)
@@ -490,18 +509,24 @@ local function reindex()
 	classOpts = { "Semua", "BasePart*" }
 	for i = 1, math.min(16, #arr) do classOpts[#classOpts + 1] = arr[i][1] end
 	classIdx = table.find(classOpts, prevClass) or 1
+end
+
+local function reindex()
+	counts, tagCounts = {}, {}
+	for _, r in ipairs(records) do
+		counts[r.class] = (counts[r.class] or 0) + 1
+		for _, t in ipairs(r.tags or {}) do tagCounts[t] = (tagCounts[t] or 0) + 1 end
+		if r.s == session then tagCounts.new = (tagCounts.new or 0) + 1 end
+		if r.pin then tagCounts.pin = (tagCounts.pin or 0) + 1 end
+	end
+	rebuildClassOpts()
 	treeDirty = true
 end
 
-local function applyScan(newRecs, env)
+local function applyScan(newRecs, env, live)
 	local adds = {}
 	for _, nr in ipairs(newRecs) do
-		local old = index[nr.key]
-		if old then
-			old.name, old.class, old.kids = nr.name, nr.class, nr.kids
-			old.tags, old.props, old.attributes, old.cstags = nr.tags, nr.props, nr.attributes, nr.cstags
-			old.depth, old.source = nr.depth, nr.source
-		else
+		if not index[nr.key] then
 			nr.s, nr.t = session, os.time()
 			index[nr.key] = nr
 			adds[#adds + 1] = nr
@@ -509,28 +534,204 @@ local function applyScan(newRecs, env)
 	end
 	if #adds > 0 then
 		table.sort(adds, function(a, b) return a.key < b.key end)
-		local merged, i, j = {}, 1, 1
-		local ra, rb = #records, #adds
-		while i <= ra and j <= rb do
-			if records[i].key <= adds[j].key then
-				merged[#merged + 1] = records[i]; i = i + 1
-			else
-				merged[#merged + 1] = adds[j]; j = j + 1
+		if #adds <= 300 then
+			for _, r in ipairs(adds) do -- sisip kecil: binary search, tanpa membangun ulang array
+				local lo, hi = 1, #records + 1
+				while lo < hi do
+					local mid = math.floor((lo + hi) / 2)
+					if records[mid].key < r.key then lo = mid + 1 else hi = mid end
+				end
+				table.insert(records, lo, r)
 			end
+		else
+			local merged, i, j = {}, 1, 1
+			local ra, rb = #records, #adds
+			while i <= ra and j <= rb do
+				if records[i].key <= adds[j].key then
+					merged[#merged + 1] = records[i]; i = i + 1
+				else
+					merged[#merged + 1] = adds[j]; j = j + 1
+				end
+			end
+			while i <= ra do merged[#merged + 1] = records[i]; i = i + 1 end
+			while j <= rb do merged[#merged + 1] = adds[j]; j = j + 1 end
+			records = merged
 		end
-		while i <= ra do merged[#merged + 1] = records[i]; i = i + 1 end
-		while j <= rb do merged[#merged + 1] = adds[j]; j = j + 1 end
-		records = merged
-		for _, r in ipairs(adds) do pending[#pending + 1] = r end
+		for _, r in ipairs(adds) do
+			counts[r.class] = (counts[r.class] or 0) + 1
+			for _, t in ipairs(r.tags or {}) do tagCounts[t] = (tagCounts[t] or 0) + 1 end
+			tagCounts.new = (tagCounts.new or 0) + 1
+			pending[#pending + 1] = r
+		end
+		rebuildClassOpts()
+		treeDirty = true
 		flushDB()
 	end
-	environment = env
-	scanNo = scanNo + 1
+	if not live then
+		environment = env
+		scanNo = scanNo + 1
+		lastAdded = #adds
+	end
 	sessionNew = sessionNew + #adds
-	lastAdded = #adds
-	reindex()
 	return #adds
 end
+
+------------------------------------------------------------------ LIVE: catat objek baru saat muncul (tanpa scan ulang)
+do -- BLOCK
+	local ROOT_SET = {}
+	for _, r in ipairs(ROOTS) do
+		if r ~= "PlayerGui" and r ~= "Backpack" then ROOT_SET[r] = true end
+	end
+	local qi, qt, qh = {}, {}, 1
+	local conns, slots = {}, {}
+
+	local function isOtherChar(inst)
+		local m = inst
+		while m and m ~= game do
+			if m:IsA("Model") then
+				local pl = Players:GetPlayerFromCharacter(m)
+				if pl and pl ~= LP then return true end
+			end
+			m = m.Parent
+		end
+		return false
+	end
+
+	-- jumlah slot nama-kembar yang sudah tercatat untuk key dasar `cand`
+	local function knownSlots(cand, batchKeys)
+		local k = slots[cand]
+		if k then return k end
+		k = 0
+		if index[cand] or batchKeys[cand] then
+			k = 1
+			while index[cand .. DUP .. (k + 1)] do k = k + 1 end
+		end
+		slots[cand] = k
+		return k
+	end
+
+	local function sibCount(parent, name, sibCache)
+		local c = sibCache[parent]
+		if c == nil then
+			local ch = parent:GetChildren()
+			if #ch > 4000 then
+				c = false -- terlalu besar: biar SCAN biasa yang menangani
+			else
+				c = {}
+				for i = 1, #ch do
+					local nm = ch[i].Name
+					c[nm] = (c[nm] or 0) + 1
+				end
+			end
+			sibCache[parent] = c
+		end
+		if c then return c[name] or 0 end
+		return nil
+	end
+
+	local function addOne(inst, out, batchKeys, sibCache)
+		if LIVE.key[inst] then return end
+		local chain, cur = {}, inst
+		while cur and cur ~= game do
+			chain[#chain + 1] = cur
+			cur = cur.Parent
+		end
+		if cur ~= game then return end
+		local svc = chain[#chain]
+		if not ROOT_SET[svc.Name] then return end
+		if isOtherChar(inst) then return end
+		local key = svc.Name
+		if not LIVE.key[svc] then
+			LIVE.key[svc] = key
+			if not index[key] and not batchKeys[key] then
+				batchKeys[key] = true
+				out[#out + 1] = { name = key, class = svc.ClassName, key = key, source = key, depth = 0,
+					kids = safe(function() return #svc:GetChildren() end, 0), tags = {} }
+			end
+		end
+		for i = #chain - 1, 1, -1 do
+			local o = chain[i]
+			local pre = LIVE.key[o]
+			if pre then
+				key = pre
+			else
+				local cand = key .. SEP .. o.Name
+				local isNew = false
+				if o == inst then
+					local k = knownSlots(cand, batchKeys)
+					if k == 0 then
+						isNew = true
+						slots[cand] = 1
+					else
+						local n = sibCount(o.Parent, o.Name, sibCache)
+						if n and n > k then
+							slots[cand] = k + 1
+							cand = cand .. DUP .. (k + 1)
+							isNew = true
+						else
+							return -- sudah tercatat
+						end
+					end
+				else
+					isNew = not (index[cand] or batchKeys[cand])
+				end
+				key = cand
+				if isNew then
+					batchKeys[key] = true
+					out[#out + 1] = describe(o, key, svc.Name, #chain - i,
+						safe(function() return #o:GetChildren() end, 0))
+				end
+				LIVE.key[o] = key
+			end
+		end
+	end
+
+	local function step()
+		local out, batchKeys, sibCache = {}, {}, {}
+		local t0 = os.clock()
+		while qh <= #qi do
+			if os.clock() - qt[qh] < 1.0 then break end -- tunggu 1 dtk: buang objek sekejap (peluru, efek)
+			local inst = qi[qh]
+			qi[qh], qt[qh] = false, false
+			qh = qh + 1
+			if inst then pcall(addOne, inst, out, batchKeys, sibCache) end
+			if os.clock() - t0 > 0.003 then break end
+		end
+		if qh > 2000 and qh > #qi / 2 then
+			qi = table.move(qi, qh, #qi, 1, {})
+			qt = table.move(qt, qh, #qt, 1, {})
+			qh = 1
+		end
+		if #out > 0 then
+			LIVE.hook(applyScan(out, environment, true))
+		end
+	end
+
+	for name in pairs(ROOT_SET) do
+		local svc = getRoot(name)
+		if svc then
+			table.insert(conns, svc.DescendantAdded:Connect(function(d)
+				if not LIVE.on or loading then return end
+				if #qi - qh > 30000 then return end
+				qi[#qi + 1] = d
+				qt[#qt + 1] = os.clock()
+			end))
+		end
+	end
+	LIVE.stop = function()
+		for _, c in ipairs(conns) do c:Disconnect() end
+		conns = {}
+	end
+	task.spawn(function()
+		while true do
+			local backlog = #qi - qh > 200
+			-- saat AUTO: antrian diproses tiap JEDA detik; selain itu tiap 0.5 dtk
+			task.wait(backlog and 0 or ((autoOn and math.max(autoDelay, 0.5)) or 0.5))
+			if gui and not gui.Parent then break end
+			if LIVE.on and not loading then pcall(step) end
+		end
+	end)
+end -- BLOCK
 
 ------------------------------------------------------------------ UI base
 local BG = Color3.fromRGB(11, 14, 23)
@@ -1241,7 +1442,7 @@ make("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), P
 
 local scanBtn = button("SCAN", UDim2.fromOffset(0, 220), UDim2.fromOffset(112, 32), explore, true)
 local autoBtn = button("AUTO: OFF", UDim2.fromOffset(116, 220), UDim2.fromOffset(100, 32), explore)
-local delayBtn = button("JEDA 3s", UDim2.fromOffset(220, 220), UDim2.fromOffset(84, 32), explore)
+local delayBtn = button("JEDA 6s", UDim2.fromOffset(220, 220), UDim2.fromOffset(84, 32), explore)
 local prevBtn = button("<", UDim2.fromOffset(308, 220), UDim2.fromOffset(34, 32), explore)
 local pageLbl = label("1/1", UDim2.fromOffset(342, 220), UDim2.fromOffset(78, 32), explore, MUTED)
 pageLbl.TextXAlignment = Enum.TextXAlignment.Center
@@ -1479,6 +1680,8 @@ local function infoText()
 		string.format("<b>Objek</b> %s   <b>Class</b> %d   <b>Sesi</b> #%d (+%s baru)   <b>Scan</b> #%d", fmtNum(#records), classCount, session, fmtNum(sessionNew), scanNo),
 		"<b>Scan terakhir</b> " .. lastScanInfo,
 	}
+	parts[#parts + 1] = "<b>LIVE</b> " .. (LIVE.on and "ON: objek baru langsung tercatat, tanpa scan ulang. AUTO = scan awal sekali lalu hanya objek baru." or "OFF.")
+		.. '  <font color="#7f8fb0">RightCtrl buka/minimize | F6 scan | F7 auto</font>'
 	if dbMsg ~= "" then parts[#parts + 1] = '<font color="#ff6470">' .. esc(dbMsg) .. "</font>" end
 	if streaming == true then
 		parts[#parts + 1] = '<font color="#ffc350">StreamingEnabled AKTIF</font>: hanya objek dekat karaktermu yang ada di client. Keliling map + auto-scan ON, hasil tersimpan kumulatif.'
@@ -1507,8 +1710,9 @@ refresh = function(keep)
 end
 
 updateHeader = function()
-	subLbl.Text = string.format('%s  •  <b>%s</b> objek  •  <font color="#5AE196">+%s</font> sesi ini  •  scan #%d',
-		esc(string.sub(game.Name, 1, 28)), fmtNum(#records), fmtNum(sessionNew), scanNo)
+	subLbl.Text = string.format('%s  •  <b>%s</b> objek  •  <font color="#5AE196">+%s</font> sesi ini  •  scan #%d%s',
+		esc(string.sub(game.Name, 1, 28)), fmtNum(#records), fmtNum(sessionNew), scanNo,
+		LIVE.on and '  •  <font color="#00D7BE">LIVE</font>' or "")
 end
 
 for _, d in ipairs(chipDefs) do
@@ -1603,7 +1807,7 @@ local function doScan()
 	miniScan.Text = "..."
 	local t0 = os.clock()
 	local estimate = math.max(#records, 15000)
-	local budget = (autoOn and not main.Visible) and 0.008 or 0.014
+	local budget = (autoOn and not main.Visible) and 0.003 or 0.004
 	local ok, recs, env = pcall(runScan, function(n)
 		scanCount = n
 		setStatus("Memindai... " .. fmtNum(n) .. " objek", "warn")
@@ -1618,6 +1822,7 @@ local function doScan()
 	miniProg.Size = UDim2.fromScale(0, 1)
 	if ok then
 		local added = applyScan(recs, env)
+		LIVE.full = true
 		lastScanInfo = string.format("#%d  %s  (%.1f dtk, +%d baru)", scanNo, os.date("%H:%M:%S"), os.clock() - t0, added)
 		if added == 0 then noGain = noGain + 1 else noGain = 0 end
 		if mini.Visible then
@@ -1626,7 +1831,10 @@ local function doScan()
 			updateHeader()
 			updateMini()
 		else
-			refresh(true)
+			updateHeader()
+			if added > 0 then
+				if autoOn then uiDirty = true else refresh(true) end
+			end
 		end
 		if added > 0 then toast("+" .. fmtNum(added) .. " objek baru", OK) end
 		setStatus(string.format("Scan #%d: %s objek total, +%s baru%s", scanNo, fmtNum(#records), fmtNum(added),
@@ -1637,16 +1845,25 @@ local function doScan()
 	end
 end
 
+LIVE.hook = function(added)
+	if added <= 0 then return end
+	if mini.Visible then
+		miniAdded = miniAdded + added
+		updateMini()
+	end
+	uiDirty = true
+	updateHeader()
+end
+
 local autoRunning = false
 local function startAuto()
 	if autoRunning then return end
 	autoRunning = true
 	task.spawn(function()
 		while autoOn and gui.Parent do
-			doScan()
-			local wait = math.max(autoDelay, 0.2) * ((noGain >= 3 and autoDelay > 0) and 3 or 1)
-			local t = 0
-			while autoOn and gui.Parent and t < wait do task.wait(0.25); t = t + 0.25 end
+			-- sekali saja per sesi: cek menyeluruh. Setelahnya hanya objek baru (LIVE), tanpa scan ulang.
+			if not LIVE.full and not scanning and not loading then doScan() end
+			task.wait(0.5)
 		end
 		autoRunning = false
 	end)
@@ -1654,11 +1871,13 @@ end
 
 local function toggleAuto()
 	autoOn = not autoOn
+	if autoOn then LIVE.on = true; LIVE.sync() end
 	syncAuto()
 	if autoOn then
 		noGain = 0
 		startAuto()
-		toast("Auto-scan ON (jeda " .. autoDelay .. "s)", OK)
+		toast(LIVE.full and ("Auto ON: hanya objek baru (tiap " .. autoDelay .. "s)")
+			or "Auto ON: scan awal sekali, lalu hanya objek baru", OK)
 	else
 		toast("Auto-scan OFF", MUTED)
 	end
@@ -1716,9 +1935,18 @@ local exportFil = button("EXPORT HASIL FILTER (FILE)", UDim2.fromOffset(0, 172),
 local nilBtn = button("SCAN NIL INSTANCES: OFF", UDim2.fromOffset(274, 172), UDim2.fromOffset(270, 34), dataPage)
 local resetBtn = button("RESET DATABASE GAME INI", UDim2.fromOffset(0, 210), UDim2.fromOffset(270, 34), dataPage)
 resetBtn.BackgroundColor3 = Color3.fromRGB(95, 38, 52)
-local keysLbl = label("<b>Shortcut PC</b>\nRightCtrl: buka/minimize   F6: scan   F7: auto-scan",
-	UDim2.fromOffset(278, 210), UDim2.fromOffset(266, 34), dataPage, MUTED, Enum.Font.Gotham, 10)
-keysLbl.TextWrapped = true
+local liveBtn = button("", UDim2.fromOffset(274, 210), UDim2.fromOffset(270, 34), dataPage)
+local function syncLive()
+	styleToggle(liveBtn, LIVE.on, "LIVE TANGKAP OBJEK BARU: " .. (LIVE.on and "ON" or "OFF"))
+	updateHeader()
+end
+syncLive()
+LIVE.sync = syncLive
+liveBtn.Activated:Connect(function()
+	LIVE.on = not LIVE.on
+	syncLive()
+	toast(LIVE.on and "LIVE ON: objek baru otomatis tercatat" or "LIVE OFF", LIVE.on and OK or MUTED)
+end)
 nilBtn.Activated:Connect(function()
 	includeNil = not includeNil
 	styleToggle(nilBtn, includeNil, "SCAN NIL INSTANCES: " .. (includeNil and "ON" or "OFF"))
@@ -1802,13 +2030,21 @@ local kb = UIS.InputBegan:Connect(function(input, gp)
 		toggleAuto()
 	end
 end)
-gui.Destroying:Connect(function() kb:Disconnect(); autoOn = false end)
+gui.Destroying:Connect(function() kb:Disconnect(); hbConn:Disconnect(); LIVE.stop(); autoOn = false end)
 
 ------------------------------------------------------------------ start
 showPage(1)
 syncAuto()
 updateHeader()
 updateMini()
+
+-- refresh daftar maksimal tiap 3 dtk saat auto-scan (hindari lag)
+task.spawn(function()
+	while gui.Parent do
+		task.wait(3)
+		if uiDirty and main.Visible and not scanning and not loading then refresh(true) end
+	end
+end)
 
 -- simpan penuh berkala bila executor tanpa appendfile / file perlu dipadatkan
 task.spawn(function()
@@ -1838,7 +2074,7 @@ task.spawn(function()
 		delayBtn.Text = autoDelay == 0 and "JEDA 0s" or ("JEDA " .. autoDelay .. "s")
 		refresh()
 		if n > 0 then
-			setStatus("Database dilanjutkan: " .. fmtNum(n) .. " objek dari sesi sebelumnya. Tekan SCAN untuk menambah.", "ok")
+			setStatus("Database dilanjutkan: " .. fmtNum(n) .. " objek dari sesi sebelumnya. LIVE aktif; SCAN = cek menyeluruh.", "ok")
 			toast("Lanjut: " .. fmtNum(n) .. " objek dimuat", OK)
 		else
 			setStatus("Database baru untuk game ini. Tekan SCAN.", "ok")
