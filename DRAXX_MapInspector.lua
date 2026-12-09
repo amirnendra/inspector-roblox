@@ -1,5 +1,5 @@
 --[[
-	DRAXX MAP INSPECTOR v4  (read-only)
+	DRAXX MAP INSPECTOR v5  (read-only)  -  dasar v4 + modul v5 di bagian bawah
 	- Hanya MEMBACA objek yang tereplikasi ke client. Tidak mengubah game,
 	  tidak memanggil remote, tidak menjalankan script apa pun.
 	- AUTO nyala otomatis: scan awal sekali, lalu semua objek baru yang muncul
@@ -20,7 +20,7 @@ local hbConn = RunService.Heartbeat:Connect(function(dt) lastDt = dt end)
 local LP = Players.LocalPlayer
 local PlayerGui = LP:WaitForChild("PlayerGui")
 
-local VERSION = "4.0"
+local VERSION = "5.0"
 local FOLDER = "DRAXX_Inspector"
 local GAME_KEY = tostring((game.GameId ~= 0) and game.GameId or game.PlaceId)
 local DB_FILE = FOLDER .. "/game_" .. GAME_KEY .. ".jsonl"
@@ -2122,3 +2122,1000 @@ task.spawn(function()
 	syncAuto()
 	startAuto()
 end)
+
+-- ================= DRAXX v5 (modul eksplorasi, peta, integritas, struktur) =================
+;(function()
+local V5 = { stats = {}, fails = {}, pos = {}, bad = {}, gone = 0, scanAt = nil, verified = false }
+local instKey = setmetatable({}, { __mode = "k" })
+
+local function posOf(obj)
+	return safe(function()
+		if obj:IsA("BasePart") then
+			if obj:IsA("Terrain") then return nil end
+			return obj.Position
+		end
+		if obj:IsA("Model") then return obj:GetPivot().Position end
+		return nil
+	end)
+end
+
+V5.size = 128
+V5.sid = os.date("%Y%m%d%H%M%S") .. "-" .. tostring(session)
+V5.dirty, V5.moves, V5.removed, V5.attr, V5.streamNew = {}, 0, 0, 0, 0
+V5.cancel, V5.retry = false, {}
+local instParent = setmetatable({}, { __mode = "k" })
+
+---------------- inspeksi: catat kegagalan + properti tambahan (format JSONL tetap)
+local baseFill = fill
+fill = function(obj, rec, source)
+	local ok, err = pcall(baseFill, obj, rec, source)
+	if not ok then rec.err = safeStr(tostring(err)) end
+	if safe(function() return obj:IsA("BasePart") end) then
+		local o = safe(function() return fmtV3(obj.Orientation) end)
+		if o then rec.props = rec.props or {}; rec.props.Orientation = o end
+		local cf = safe(function() return tostring(obj.CFrame) end)
+		if cf then rec.props = rec.props or {}; rec.props.CFrame = cf end
+	end
+	-- properti yang tidak bisa dibaca dicatat beserta alasannya
+	for _, pn in ipairs(LIVE.extra[rec.class] or {}) do
+		local okp, why = pcall(LIVE.getprop, obj, pn)
+		if not okp then
+			rec.noprop = rec.noprop or {}
+			rec.noprop[pn] = safeStr(string.sub(tostring(why), 1, 80))
+		end
+	end
+	rec.insp, rec.sid, rec.seen, rec.status = os.time(), V5.sid, os.time(), "ada"
+	if source == "Workspace" then
+		local p = posOf(obj)
+		if p then
+			rec.pos = { math.floor(p.X), math.floor(p.Y), math.floor(p.Z) }
+			rec.zone = math.floor(p.X / V5.size) .. "," .. math.floor(p.Z / V5.size) .. "@" .. V5.size
+		end
+	end
+end
+local more = {
+	DragDetector = { "MaxActivationDistance", "Enabled" }, RopeConstraint = { "Attachment0", "Attachment1", "Length" },
+	BallSocketConstraint = { "Attachment0", "Attachment1" }, Sound = { "PlaybackSpeed" },
+	ImageLabel = { "Image" }, ImageButton = { "Image" }, ScrollingFrame = { "CanvasSize" },
+	Frame = { "Size", "Position" }, Animator = {}, Configuration = {}, MaterialVariant = { "BaseMaterial" },
+}
+for class, list in pairs(more) do LIVE.extra[class] = list end
+LIVE.dv = 4 -- record lama dibaca ulang SATU kali
+
+---------------- perubahan: pindah parent, hilang, atribut
+local FIELDS = { "name", "class", "kids", "tags", "props", "attributes", "cstags", "v", "err", "noprop",
+	"pos", "zone", "insp", "sid", "seen", "status" }
+local function dirty(r) V5.dirty[r.key] = r end
+local function moved(oldKey, newKey, newRec)
+	V5.moves = V5.moves + 1
+	local old = index[oldKey]
+	if old then old.status, old.movedTo = "pindah", newKey; dirty(old) end
+	if newRec then newRec.movedFrom = oldKey; dirty(newRec) end
+end
+local function reinspect(obj, key)
+	local r = index[key]
+	if not r then return end
+	local nr = describe(obj, key, r.source, r.depth, r.kids)
+	for _, f in ipairs(FIELDS) do r[f] = nr[f] end
+	dirty(r)
+end
+local watched, watchConns, watchCount, queued = setmetatable({}, { __mode = "k" }), {}, 0, {}
+local function watchAttr(obj, key)
+	if watched[obj] or watchCount >= 2000 then return end
+	watched[obj], watchCount = true, watchCount + 1
+	local ok, conn = pcall(function()
+		return obj.AttributeChanged:Connect(function()
+			if queued[obj] or not LIVE.on then return end
+			queued[obj] = true
+			task.delay(1, function()
+				queued[obj] = nil
+				V5.attr = V5.attr + 1
+				pcall(reinspect, obj, key)
+			end)
+		end)
+	end)
+	if ok then watchConns[#watchConns + 1] = conn end
+end
+
+---------------- scanner iteratif tanpa batas kedalaman
+runScan = function(onProgress, budget)
+	local out, upgraded, n = {}, {}, 0
+	local stats, fails, pos, bad = {}, {}, {}, {}
+	local visited = {}
+	local lastYield, startedAt = os.clock(), os.time()
+	local function breathe()
+		local b = budget
+		if lastDt > 0.07 then b = budget * 0.5 end
+		if os.clock() - lastYield > b then task.wait(); lastYield = os.clock() end
+	end
+	local function fail(st, key, class, reason, obj)
+		st.failed = st.failed + 1
+		fails[#fails + 1] = { key = key, class = class, root = st.name, reason = reason }
+		if st.name == "Workspace" then bad[#bad + 1] = (obj and posOf(obj)) or false end
+	end
+
+	V5.cancel = false
+	local list = {}
+	for _, r in ipairs(ROOTS) do list[#list + 1] = r end
+	if includeNil then list[#list + 1] = "NilInstances" end
+
+	for _, rootName in ipairs(list) do
+		local t0 = os.clock()
+		local st = { name = rootName, direct = 0, found = 0, inspected = 0, failed = 0, skipped = 0,
+			missed = 0, pending = 0, status = "PENDING", time = os.date("%H:%M:%S") }
+		stats[#stats + 1] = st
+		local root, kids, cls
+		if V5.cancel then
+			-- dibatalkan: root ini tetap PENDING
+		elseif rootName == "NilInstances" then
+			local got = safe(function() return getnilinstances() end)
+			if got then
+				kids, cls = {}, "NilInstances"
+				for _, i in ipairs(got) do if typeof(i) == "Instance" then kids[#kids + 1] = i end end
+			end
+		else
+			root = getRoot(rootName)
+			if root then
+				local ok, res = pcall(function() return root:GetChildren() end)
+				if ok then kids, cls = res, root.ClassName
+				else st.status = "FAILED"; fail(st, rootName, "?", safeStr(tostring(res))) end
+			end
+		end
+		if not kids then
+			if st.status ~= "FAILED" and not V5.cancel then st.status = "UNKNOWN" end
+		else
+			st.direct = #kids
+			if not index[rootName] then
+				out[#out + 1] = { name = rootName, class = cls, key = rootName, source = rootName,
+					depth = 0, kids = #kids, tags = {} }
+			end
+			local stack = {}
+			local skipped = {}
+			-- kunci identik dengan v4: saudara bernama kembar diurutkan lalu diberi nomor
+			local function pushKids(ch, parentKey, depth)
+				local names, items, dup = {}, {}, false
+				for i = 1, #ch do
+					local nm = safe(function() return ch[i].Name end)
+					if nm then
+						if names[nm] then dup = true end
+						names[nm] = true
+						items[#items + 1] = ch[i]
+					else
+						st.found = st.found + 1
+						fail(st, parentKey .. SEP .. "?", "?", "Name tidak bisa dibaca")
+					end
+				end
+				if dup then pcall(table.sort, items, lessInst) end
+				local seen, batch = {}, {}
+				for i = 1, #items do
+					local nm = items[i].Name
+					local c = (seen[nm] or 0) + 1
+					seen[nm] = c
+					local seg = nm
+					if c > 1 then seg = nm .. DUP .. c end
+					batch[i] = { items[i], parentKey .. SEP .. seg, depth }
+				end
+				for i = #batch, 1, -1 do stack[#stack + 1] = batch[i] end
+			end
+
+			local function visit(obj, key, depth)
+				if obj == gui or (rootName == "Players" and SPECIAL[obj.Name] and obj.Parent == LP) then
+					skipped[obj] = true; st.skipped = st.skipped + 1; return
+				end
+				local class = obj.ClassName
+				if class == "Model" or class == "Actor" then
+					local pl = Players:GetPlayerFromCharacter(obj)
+					if pl and pl ~= LP then skipped[obj] = true; st.skipped = st.skipped + 1; return end
+				end
+				st.found = st.found + 1
+				local prevKey, prevParent = instKey[obj], instParent[obj]
+				instKey[obj], instParent[obj] = key, obj.Parent
+				local ok, ch = pcall(function() return obj:GetChildren() end)
+				local known = index[key]
+				local rec = known
+				if not known then
+					rec = describe(obj, key, rootName, depth, ok and #ch or 0)
+					out[#out + 1] = rec
+				elseif known.v ~= LIVE.dv then
+					local nr = describe(obj, key, rootName, depth, ok and #ch or 0)
+					known.name, known.class, known.kids, known.tags = nr.name, nr.class, nr.kids, nr.tags
+					for _, f in ipairs(FIELDS) do known[f] = nr[f] end
+					upgraded[#upgraded + 1] = known
+				end
+				if known then
+					known.seen = os.time()
+					if known.status and known.status ~= "ada" then known.status = "ada"; dirty(known) end
+				end
+				if prevKey and prevKey ~= key and prevParent and prevParent ~= obj.Parent then moved(prevKey, key, rec) end
+				if rec.attributes then watchAttr(obj, key) end
+				if not ok then fail(st, key, class, "GetChildren: " .. safeStr(tostring(ch)), obj)
+				elseif rec.err then fail(st, key, class, rec.err, obj)
+				else st.inspected = st.inspected + 1 end
+				if rootName == "Workspace" then
+					local p = posOf(obj)
+					if p then pos[#pos + 1] = p end
+				end
+				if ok and #ch > 0 then pushKids(ch, key, depth + 1) end
+			end
+
+			pushKids(kids, rootName, 1)
+			while #stack > 0 do
+				if V5.cancel or (gui and not gui.Parent) then break end
+				local item = table.remove(stack)
+				if not visited[item[1]] then
+					visited[item[1]] = true
+					local ok, err = pcall(visit, item[1], item[2], item[3])
+					if not ok then fail(st, item[2], "?", safeStr(tostring(err)), item[1]) end
+				end
+				n = n + 1
+				if n % 500 == 0 then onProgress(n) end
+				breathe()
+			end
+			st.pending = #stack
+
+			-- verifikasi: bandingkan dengan GetDescendants
+			local verified = false
+			if root and st.pending == 0 then
+				local ok, all = pcall(function() return root:GetDescendants() end)
+				if ok then
+					verified = true
+					for i = 1, #all do
+						local d = all[i]
+						if not visited[d] then
+							local a = d
+							while a and a ~= root and not skipped[a] do a = a.Parent end
+							if not (a and skipped[a]) then
+								st.missed = st.missed + 1
+								if rootName == "Workspace" then bad[#bad + 1] = posOf(d) or false end
+							end
+						end
+						if i % 500 == 0 then breathe() end
+					end
+				end
+			end
+			if V5.cancel then st.status = "PENDING"
+			elseif verified and st.failed == 0 and st.missed == 0 then st.status = "COMPLETE"
+			elseif st.inspected == 0 and st.failed > 0 then st.status = "FAILED"
+			else st.status = "PARTIAL" end
+		end
+		st.duration = os.clock() - t0
+	end
+	V5.stats, V5.fails, V5.pos, V5.bad = stats, fails, pos, bad
+	if V5.onScan then pcall(V5.onScan, startedAt) end
+	return out, collectEnvironment(), upgraded
+end
+
+---------------- objek hilang / pindah (semua root yang bisa dipantau)
+local function onRemoving(d)
+	local key = instKey[d] or LIVE.key[d]
+	if not key then return end
+	local oldParent = d.Parent
+	task.delay(1, function()
+		local r = index[key]
+		-- anak dari model yang dihapus masih punya Parent, jadi cek apakah masih di dalam game
+		local inGame = safe(function() return d:IsDescendantOf(game) end, d.Parent ~= nil)
+		if not inGame then
+			V5.gone = V5.gone + 1
+			if r then
+				local streaming = r.source == "Workspace" and safe(function() return workspace.StreamingEnabled end)
+				r.status = streaming and "tak_terlihat" or "hilang"
+				dirty(r)
+			end
+		elseif d.Parent ~= oldParent then
+			if r then r.status = "pindah"; dirty(r) end
+			LIVE.key[d] = nil
+		end
+	end)
+end
+local rmConns = {}
+for _, name in ipairs(ROOTS) do
+	if name ~= "CoreGui" and name ~= "Character" then
+		local ok, conn = pcall(function() return getRoot(name).DescendantRemoving:Connect(onRemoving) end)
+		if ok then rmConns[#rmConns + 1] = conn end
+	end
+end
+local baseHook = LIVE.hook
+LIVE.hook = function(added) V5.streamNew = V5.streamNew + added; baseHook(added) end
+
+-- cadangan database v4, dibuat sekali sebelum metadata v5 ditulis
+if canPersist and safe(function() return isfile(DB_FILE) end) and not safe(function() return isfile(DB_FILE .. ".bak") end) then
+	pcall(function() writefile(DB_FILE .. ".bak", readfile(DB_FILE)) end)
+end
+
+---------------- eksplorasi (file terpisah, per PlaceId)
+local FILE = (string.find(DB_FILE, "^DRAXX_game_") and "DRAXX_" or (FOLDER .. "/"))
+	.. "explore_" .. tostring(game.PlaceId) .. ".json"
+local data = { size = 128, grids = {}, route = {}, sessions = {} }
+local fileMsg = ""
+if canPersist and safe(function() return isfile(FILE) end) then
+	local raw = safe(function() return readfile(FILE) end)
+	local d = raw and safe(function() return HttpService:JSONDecode(raw) end)
+	if type(d) == "table" and type(d.grids) == "table" then
+		data = d
+		data.route, data.sessions = data.route or {}, data.sessions or {}
+	else
+		pcall(writefile, FILE .. ".rusak", raw or "")
+		fileMsg = "File eksplorasi rusak, dicadangkan ke .rusak"
+	end
+end
+local sess = { start = os.time(), last = os.time(), zones = 0, targets = 0, respawns = 0, list = {}, done = {} }
+data.sessions[#data.sessions + 1] = sess
+while #data.sessions > 10 do table.remove(data.sessions, 1) end
+
+data.blocked = data.blocked or {}
+V5.size = data.size
+local me, target, skip, lastChar = nil, nil, {}, nil
+local zoneBad = {}
+local zoneObjs = {}
+
+local function zones()
+	local k = tostring(data.size)
+	data.grids[k] = data.grids[k] or {}
+	return data.grids[k]
+end
+local function cell(x, z) return math.floor(x / data.size), math.floor(z / data.size) end
+local function zid(i, k) return i .. "," .. k end
+local function center(i, k) return (i + 0.5) * data.size, (k + 0.5) * data.size end
+
+local function blocked()
+	local k = tostring(data.size)
+	data.blocked[k] = data.blocked[k] or {}
+	return data.blocked[k]
+end
+
+local function countObjects()
+	zoneObjs, zoneBad = {}, {}
+	for _, p in ipairs(V5.bad) do
+		if p then
+			local id = zid(cell(p.X, p.Z))
+			zoneBad[id] = (zoneBad[id] or 0) + 1
+		end
+	end
+	for _, p in ipairs(V5.pos) do
+		local id = zid(cell(p.X, p.Z))
+		zoneObjs[id] = (zoneObjs[id] or 0) + 1
+	end
+end
+
+-- VISITED != SCANNED: butuh scan yang mulai SETELAH zona dikunjungi, tanpa objek gagal/terlewat
+V5.onScan = function(startedAt)
+	countObjects()
+	local unknownBad = false
+	for _, p in ipairs(V5.bad) do if not p then unknownBad = true end end
+	data.roots = V5.stats
+	local streaming = safe(function() return workspace.StreamingEnabled end)
+	local ws
+	for _, st in ipairs(V5.stats) do if st.name == "Workspace" then ws = st end end
+	if not ws or ws.pending > 0 or ws.status == "FAILED" or ws.status == "UNKNOWN" then return end
+	for id, z in pairs(zones()) do
+		local i, k = string.match(id, "^(%-?%d+),(%-?%d+)$")
+		i, k = tonumber(i), tonumber(k)
+		local near = true
+		if streaming then
+			near = false
+			if me then
+				local a, b = cell(me.x, me.z)
+				near = math.abs(a - i) <= 1 and math.abs(b - k) <= 1
+			end
+		end
+		if z.t <= startedAt and near then
+			local nb = zoneBad[id] or 0
+			if nb > 0 and nb >= (zoneObjs[id] or 0) then z.st = "failed"
+			elseif nb > 0 or unknownBad then z.st = "partial"
+			else z.st = "scanned" end
+		end
+	end
+end
+
+local function track()
+	local char = LP.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then me = nil; return end
+	local respawn = lastChar ~= nil and char ~= lastChar
+	if respawn then sess.respawns = sess.respawns + 1 end
+	lastChar = char
+	local p, look = hrp.Position, hrp.CFrame.LookVector
+	me = { x = p.X, y = p.Y, z = p.Z, lx = look.X, lz = look.Z }
+	sess.last = os.time()
+	if not sess.sx then sess.sx, sess.sz = math.floor(p.X), math.floor(p.Z) end
+	sess.ex, sess.ez = math.floor(p.X), math.floor(p.Z)
+	local last = data.route[#data.route]
+	if not last or respawn or (p.X - last[1]) ^ 2 + (p.Z - last[2]) ^ 2 > 64 then
+		-- elemen ke-3 = 1 berarti awal segmen baru (respawn / sesi baru)
+		local brk = (respawn or not V5.routed) and 1 or 0
+		V5.routed = true
+		data.route[#data.route + 1] = { math.floor(p.X), math.floor(p.Z), brk, sess.start }
+		while #data.route > 600 do table.remove(data.route, 1) end
+	end
+	local i, k = cell(p.X, p.Z)
+	local id = zid(i, k)
+	local z = zones()[id]
+	if not z then
+		z = { t = os.time(), st = "visited" }
+		zones()[id] = z
+		sess.zones = sess.zones + 1
+		if #sess.list < 200 then sess.list[#sess.list + 1] = id end
+	end
+	z.last = os.time()
+	if target == id then
+		sess.targets = sess.targets + 1
+		sess.done[#sess.done + 1] = id
+		target = nil
+		toast("Target tercapai", OK)
+	end
+end
+
+-- kandidat: zona berisi objek yang diketahui + tetangga zona yang dikunjungi
+local function candidates()
+	local set, vis, no = {}, zones(), blocked()
+	for id in pairs(zoneObjs) do if not vis[id] then set[id] = true end end
+	for id in pairs(vis) do
+		local i, k = string.match(id, "^(%-?%d+),(%-?%d+)$")
+		i, k = tonumber(i), tonumber(k)
+		for _, d in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+			local n = zid(i + d[1], k + d[2])
+			if not vis[n] then set[n] = true end
+		end
+	end
+	local arr = {}
+	for id in pairs(set) do
+		if no[id] then set[id] = nil end
+	end
+	for id in pairs(set) do
+		local i, k = string.match(id, "^(%-?%d+),(%-?%d+)$")
+		local x, z = center(tonumber(i), tonumber(k))
+		local d = me and math.sqrt((x - me.x) ^ 2 + (z - me.z) ^ 2) or 0
+		arr[#arr + 1] = { id = id, x = x, z = z, d = d }
+	end
+	table.sort(arr, function(a, b) if a.d ~= b.d then return a.d < b.d end return a.id < b.id end)
+	return arr
+end
+
+local DIRS = { "UTARA", "TIMUR LAUT", "TIMUR", "TENGGARA", "SELATAN", "BARAT DAYA", "BARAT", "BARAT LAUT" }
+local REL = { "DEPAN", "DEPAN-KANAN", "KANAN", "BELAKANG-KANAN", "BELAKANG", "BELAKANG-KIRI", "KIRI", "DEPAN-KIRI" }
+-- sudut searah jarum jam dari Utara (-Z)
+local function bearing(dx, dz) return math.deg(math.atan(dx, -dz)) % 360 end
+if math.atan2 then bearing = function(dx, dz) return math.deg(math.atan2(dx, -dz)) % 360 end end
+local function sector(deg) return math.floor((deg % 360 + 22.5) / 45) % 8 + 1 end
+
+local function targetInfo()
+	if not target or not me then return nil end
+	local i, k = string.match(target, "^(%-?%d+),(%-?%d+)$")
+	local x, z = center(tonumber(i), tonumber(k))
+	local deg = bearing(x - me.x, z - me.z)
+	return { x = x, z = z, d = math.sqrt((x - me.x) ^ 2 + (z - me.z) ^ 2),
+		dir = DIRS[sector(deg)], rel = REL[sector(deg - bearing(me.lx, me.lz))] }
+end
+
+local function coverage()
+	local v, s, p = 0, 0, 0
+	for _, z in pairs(zones()) do
+		v = v + 1
+		if z.st == "scanned" then s = s + 1 elseif z.st == "partial" or z.st == "failed" then p = p + 1 end
+	end
+	local u = #candidates()
+	return v, s, p, u
+end
+
+local function save()
+	if not canPersist then return end
+	local ok = pcall(function() writefile(FILE, HttpService:JSONEncode(data)) end)
+	if not ok then fileMsg = "Gagal menyimpan file eksplorasi" end
+end
+
+---------------- UI: dua tab baru di dalam jendela DRAXX
+local mapPage = make("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false }, content, 0)
+local checkPage = make("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false }, content, 0)
+local treePage = make("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false }, content, 0)
+for _, e in ipairs({ { mapPage, "PETA" }, { checkPage, "INTEGRITAS" }, { treePage, "STRUKTUR" } }) do
+	local idx = #pages + 1
+	pages[idx] = e[1]
+	navBtns[idx] = make("TextButton", { Text = e[2], BackgroundColor3 = ACCENT, BackgroundTransparency = 1,
+		TextColor3 = MUTED, Font = Enum.Font.GothamBold, TextSize = 11, AutoButtonColor = false }, navBox, 6)
+	navBtns[idx].Activated:Connect(function() showPage(idx) end)
+end
+for i, b in ipairs(navBtns) do
+	b.Position, b.Size = UDim2.fromOffset(2 + (i - 1) * 90, 2), UDim2.fromOffset(88, 22)
+end
+
+local MW, MH = 336, 188
+local map = make("Frame", { Size = UDim2.fromOffset(MW, MH), BackgroundColor3 = PANEL, ClipsDescendants = true }, mapPage, 6)
+local side = label("", UDim2.fromOffset(342, 0), UDim2.fromOffset(202, 188), mapPage, TEXT, Enum.Font.Gotham, 10)
+side.TextWrapped, side.TextYAlignment = true, Enum.TextYAlignment.Top
+
+local view = { px = 24, ox = 0, oz = 0, grid = true, labels = false, route = true, target = true }
+local pool, used = {}, 0
+local function piece(x, y, w, h, color, rot, text, trans, z)
+	used = used + 1
+	local f = pool[used]
+	if not f then
+		f = make("TextLabel", { Font = Enum.Font.GothamBold, TextSize = 8, TextColor3 = TEXT,
+			AnchorPoint = Vector2.new(0.5, 0.5) }, map, 0)
+		pool[used] = f
+	end
+	f.Position, f.Size = UDim2.fromOffset(x, y), UDim2.fromOffset(w, h)
+	f.BackgroundColor3, f.BackgroundTransparency = color, trans or 0
+	f.Rotation, f.Text, f.ZIndex, f.Visible = rot or 0, text or "", z or 1, true
+end
+
+local COL = { visited = ACCENT, scanned = OK, partial = Color3.fromRGB(255, 140, 40), scanning = Color3.fromRGB(255, 225, 60),
+	none = Color3.fromRGB(80, 85, 100), failed = BAD }
+
+local function drawMap()
+	used = 0
+	local cx, cz = (me and me.x or 0) + view.ox, (me and me.z or 0) + view.oz
+	local s = view.px / data.size
+	local function sx(x) return (x - cx) * s + MW / 2 end
+	local function sy(z) return (z - cz) * s + MH / 2 end
+	local vis = zones()
+	local a, b = cell(cx - MW / 2 / s, cz - MH / 2 / s)
+	local c, d = cell(cx + MW / 2 / s, cz + MH / 2 / s)
+	local mi, mk
+	if me then mi, mk = cell(me.x, me.z) end
+	for i = a, c do
+		for k = b, d do
+			local id = zid(i, k)
+			local z = vis[id]
+			if z or zoneObjs[id] then
+				local st = z and z.st or "none"
+				if scanning and i == mi and k == mk then st = "scanning" end
+				local x, y = center(i, k)
+				local size = view.px - (view.grid and 1 or 0)
+				piece(sx(x), sy(y), size, size, COL[st], 0, view.labels and id or "", 0.45)
+			end
+		end
+	end
+	local function line(x1, y1, x2, y2, color)
+		local dx, dy = x2 - x1, y2 - y1
+		local deg = (bearing(dx, dy) - 90) % 360
+		piece((x1 + x2) / 2, (y1 + y2) / 2, math.sqrt(dx * dx + dy * dy), 2, color, deg, "", 0, 2)
+	end
+	if view.route then
+		for i = math.max(2, #data.route - 120), #data.route do
+			local p, q = data.route[i - 1], data.route[i]
+			if q[3] ~= 1 then line(sx(p[1]), sy(p[2]), sx(q[1]), sy(q[2]), q[4] == sess.start and TEXT or MUTED) end
+		end
+	end
+	local t = targetInfo()
+	if view.target and t then
+		if view.route then line(sx(me.x), sy(me.z), sx(t.x), sy(t.z), WARN) end
+		piece(sx(t.x), sy(t.z), 10, 10, BAD, 45, "", 0, 3)
+	end
+	if me then piece(sx(me.x), sy(me.z), 16, 16, TEXT, bearing(me.lx, me.lz), "▲", 1, 4) end
+	for i = used + 1, #pool do pool[i].Visible = false end
+
+	local v, sc, pt, un = coverage()
+	local lines = {
+		me and string.format("<b>Posisi</b> %.0f, %.0f, %.0f", me.x, me.y, me.z) or "<b>Posisi</b> karakter belum ada",
+		me and ("<b>Zona</b> " .. zid(mi, mk) .. "  (ukuran " .. data.size .. ")") or "",
+		string.format("<b>Dikunjungi</b> %d  <b>Scanned</b> %d  <b>Partial</b> %d", v, sc, pt),
+		string.format("<b>Belum (kandidat)</b> %d", un),
+		string.format("<b>Coverage</b> %.1f%% dari %d zona diketahui", sc / math.max(1, v + un) * 100, v + un),
+	}
+	if t then
+		lines[#lines + 1] = string.format("\n<b>TARGET %s</b>\n%.0f, %.0f\n~%.0f stud (garis lurus)\n%s | %s",
+			target, t.x, t.z, t.d, t.dir, t.rel)
+	end
+	if safe(function() return workspace.StreamingEnabled end) then
+		lines[#lines + 1] = "\nStreaming aktif: peta hanya perkiraan"
+	end
+	if fileMsg ~= "" then lines[#lines + 1] = fileMsg end
+	side.Text = table.concat(lines, "\n")
+end
+
+local function pick(nextOne)
+	if nextOne and target then skip[target] = true end
+	local arr = candidates()
+	target = nil
+	for _, c in ipairs(arr) do
+		if not skip[c.id] then target = c.id; break end
+	end
+	if not target and arr[1] then skip = {}; target = arr[1].id end
+	if not target then toast("Belum ada kandidat zona", WARN) end
+end
+
+local function tool(parent, col, row, w, text, fn)
+	local b = button(text, UDim2.fromOffset(col, 192 + row * 31), UDim2.fromOffset(w, 28), parent)
+	b.Activated:Connect(function() fn(b); drawMap() end)
+	return b
+end
+tool(mapPage, 0, 0, 40, "+", function() view.px = math.min(64, view.px + 6) end)
+tool(mapPage, 44, 0, 40, "-", function() view.px = math.max(12, view.px - 6) end)
+for i, d in ipairs({ { "◀", -1, 0 }, { "▲", 0, -1 }, { "▼", 0, 1 }, { "▶", 1, 0 } }) do
+	tool(mapPage, 88 + (i - 1) * 38, 0, 34, d[1], function()
+		view.ox, view.oz = view.ox + d[2] * data.size * 2, view.oz + d[3] * data.size * 2
+	end)
+end
+tool(mapPage, 240, 0, 96, "KE PEMAIN", function() view.ox, view.oz = 0, 0 end)
+tool(mapPage, 342, 0, 64, "TARGET", function() pick(false) end)
+tool(mapPage, 410, 0, 64, "NEXT", function() pick(true) end)
+tool(mapPage, 478, 0, 66, "CLEAR", function() target = nil end)
+tool(mapPage, 0, 1, 60, "GRID", function() view.grid = not view.grid end)
+tool(mapPage, 64, 1, 60, "LABEL", function() view.labels = not view.labels end)
+tool(mapPage, 128, 1, 60, "RUTE", function() view.route = not view.route end)
+tool(mapPage, 192, 1, 78, "TANDA TGT", function() view.target = not view.target end)
+local SIZES = { 64, 128, 256 }
+local function setSize(n)
+	data.size, V5.size, target, skip = n, n, nil, {}
+	countObjects()
+end
+tool(mapPage, 274, 1, 62, "GRID " .. data.size, function(b)
+	local n = SIZES[1]
+	for i, v in ipairs(SIZES) do if v == data.size then n = SIZES[i % #SIZES + 1] end end
+	setSize(n)
+	b.Text = "GRID " .. n
+end)
+local STATUS = { visited = "VISITED", scanned = "SCANNED", partial = "PARTIAL", failed = "FAILED" }
+local function zoneList()
+	local rows, seen = {}, {}
+	local function add(id, status)
+		if seen[id] then return end
+		seen[id] = true
+		local i, k = string.match(id, "^(%-?%d+),(%-?%d+)$")
+		i, k = tonumber(i), tonumber(k)
+		local z = zones()[id]
+		local x, w = center(i, k)
+		local total, nb = zoneObjs[id] or 0, zoneBad[id] or 0
+		rows[#rows + 1] = string.format("%s  %s  pusat %.0f,%.0f  batas X %d..%d Z %d..%d  objek %d  ok %d  gagal %d  %s  verifikasi %s",
+			id, status, x, w, i * data.size, (i + 1) * data.size, k * data.size, (k + 1) * data.size, total,
+			math.max(0, total - nb), nb, z and os.date("%H:%M:%S", z.last or z.t) or "-",
+			status == "SCANNED" and "LULUS" or "BELUM")
+	end
+	local mine
+	if me then mine = zid(cell(me.x, me.z)) end
+	for id, z in pairs(zones()) do add(id, (scanning and id == mine) and "SCANNING" or STATUS[z.st] or "UNKNOWN") end
+	for id in pairs(blocked()) do add(id, "UNKNOWN") end
+	for _, c in ipairs(candidates()) do add(c.id, "UNEXPLORED") end
+	table.sort(rows)
+	local x1, x2, z1, z2
+	for _, p in ipairs(V5.pos) do
+		x1, x2 = math.min(x1 or p.X, p.X), math.max(x2 or p.X, p.X)
+		z1, z2 = math.min(z1 or p.Z, p.Z), math.max(z2 or p.Z, p.Z)
+	end
+	if x1 then
+		table.insert(rows, 1, string.format("PERKIRAAN AREA dari objek yang tersedia: X %.0f..%.0f  Z %.0f..%.0f\n", x1, x2, z1, z2))
+	end
+	return table.concat(rows, "\n")
+end
+local function history()
+	local out = { "Titik rute tersimpan: " .. #data.route }
+	for i, s in ipairs(data.sessions) do
+		out[#out + 1] = string.format("\nSesi %d  %s  durasi %d dtk  respawn %d\n  awal %s,%s  akhir %s,%s\n  zona baru %d: %s\n  target selesai %d: %s",
+			i, os.date("%d/%m %H:%M", s.start), s.last - s.start, s.respawns, tostring(s.sx), tostring(s.sz),
+			tostring(s.ex), tostring(s.ez), s.zones, table.concat(s.list or {}, " "), s.targets, table.concat(s.done or {}, " "))
+	end
+	local done = {}
+	for id, z in pairs(zones()) do if z.st == "scanned" then done[#done + 1] = id end end
+	table.sort(done)
+	out[#out + 1] = "\nZona SCANNED: " .. table.concat(done, " ")
+	return table.concat(out, "\n")
+end
+tool(mapPage, 342, 1, 99, "DAFTAR ZONA", function() showDetail("Grid coverage", zoneList(), nil) end)
+tool(mapPage, 445, 1, 99, "RIWAYAT", function() showDetail("Riwayat eksplorasi", history(), nil) end)
+
+-- ukuran grid bebas + tandai target tak terjangkau
+local sizeBox = make("TextBox", { PlaceholderText = "grid bebas", Text = "", ClearTextOnFocus = false,
+	Position = UDim2.fromOffset(2, 2), Size = UDim2.fromOffset(62, 20), BackgroundColor3 = BG, TextColor3 = TEXT,
+	Font = Enum.Font.Code, TextSize = 10, ZIndex = 8 }, map)
+sizeBox.FocusLost:Connect(function()
+	local n = tonumber(sizeBox.Text)
+	if n then setSize(math.floor(math.clamp(n, 16, 2048))); drawMap() end
+end)
+local blockBtn = button("TAK TERJANGKAU", UDim2.fromOffset(238, 2), UDim2.fromOffset(96, 20), map)
+blockBtn.TextSize, blockBtn.ZIndex = 9, 8
+blockBtn.Activated:Connect(function()
+	if target then blocked()[target] = true; target = nil; pick(false); drawMap() end
+end)
+
+-- geser peta dengan jari / mouse
+map.Active = true
+local drag, last
+map.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+		drag, last = i, i.Position
+	end
+end)
+local d1 = UIS.InputChanged:Connect(function(i)
+	if drag and (i == drag or i.UserInputType == Enum.UserInputType.MouseMovement) then
+		local sc = main:FindFirstChildOfClass("UIScale")
+		local k = data.size / view.px / (sc and sc.Scale or 1)
+		view.ox, view.oz = view.ox - (i.Position.X - last.X) * k, view.oz - (i.Position.Y - last.Y) * k
+		last = i.Position
+		drawMap()
+	end
+end)
+local d2 = UIS.InputEnded:Connect(function(i)
+	if drag and (i == drag or i.UserInputType == Enum.UserInputType.MouseButton1) then drag = nil end
+end)
+gui.Destroying:Connect(function() d1:Disconnect(); d2:Disconnect() end)
+
+local function report()
+	local out = { "ROOT                 STATUS    anak  temu  ok  gagal lewat luput pending  dtk" }
+	for _, s in ipairs(V5.stats) do
+		out[#out + 1] = string.format("%-20s %-9s %d / %d / %d / %d / %d / %d / %d / %.2f  (%s)", s.name, s.status,
+			s.direct, s.found, s.inspected, s.failed, s.skipped, s.missed, s.pending, s.duration or 0, s.time)
+	end
+	if #V5.stats == 0 then out = { "Belum ada scan v5. Tekan SCAN ULANG." } end
+	out[#out + 1] = string.format("\nSesi %s | hilang %d | pindah %d | atribut berubah %d | baru lewat LIVE %d", V5.sid,
+		V5.gone, V5.moves, V5.attr, V5.streamNew)
+	if safe(function() return workspace.StreamingEnabled end) then
+		out[#out + 1] = "StreamingEnabled AKTIF: COMPLETE hanya berarti lengkap untuk yang sedang ada di client."
+	end
+	out[#out + 1] = "\nOBJEK GAGAL (" .. #V5.fails .. ")"
+	for i = 1, math.min(150, #V5.fails) do
+		local f = V5.fails[i]
+		out[#out + 1] = pathOf(f) .. " [" .. f.class .. "] " .. f.root .. ": " .. f.reason .. "  (dicoba ulang " .. (V5.retry[f.key] or 0) .. "x)"
+	end
+	return table.concat(out, "\n")
+end
+local info = label("", UDim2.fromOffset(4, 0), UDim2.fromOffset(540, 210), checkPage, TEXT, Enum.Font.Code, 10)
+info.RichText, info.TextYAlignment, info.TextTruncate = false, Enum.TextYAlignment.Top, Enum.TextTruncate.AtEnd
+local function drawCheck()
+	local out = {}
+	for _, s in ipairs(V5.stats) do
+		out[#out + 1] = string.format("%s: %s %d/%d", s.name, s.status, s.inspected, s.found)
+	end
+	local half = math.ceil(#out / 2)
+	for i = 1, half do out[i] = string.format("%-40s %s", out[i], out[i + half] or "") end
+	for i = #out, half + 1, -1 do out[i] = nil end
+	out[#out + 1] = "Gagal: " .. #V5.fails .. "   Hilang: " .. V5.gone
+	info.Text = table.concat(out, "\n")
+end
+button("LAPORAN LENGKAP", UDim2.fromOffset(0, 220), UDim2.fromOffset(180, 32), checkPage).Activated:Connect(function()
+	showDetail("Integritas scan", report(), nil)
+end)
+button("COBA ULANG YANG GAGAL", UDim2.fromOffset(184, 220), UDim2.fromOffset(180, 32), checkPage).Activated:Connect(function()
+	for _, f in ipairs(V5.fails) do
+		V5.retry[f.key] = (V5.retry[f.key] or 0) + 1
+		if index[f.key] then index[f.key].v = nil end
+	end
+	triggerScan()
+end)
+button("STOP SCAN", UDim2.fromOffset(368, 220), UDim2.fromOffset(86, 32), checkPage).Activated:Connect(function()
+	V5.cancel = true
+end)
+button("SCAN ULANG", UDim2.fromOffset(458, 220), UDim2.fromOffset(86, 32), checkPage, true).Activated:Connect(function()
+	triggerScan()
+end)
+
+---------------- struktur map: klasifikasi + entitas + hierarki
+local WORDS = {
+	Bangunan = { "building", "house", "rumah", "gedung", "shop", "tower", "wall", "roof", "door" },
+	Ruangan = { "room", "ruang", "kamar", "hall", "lobby" }, Jalan = { "road", "street", "jalan", "path", "sidewalk" },
+	Jembatan = { "bridge", "jembatan" }, Terrain = { "terrain", "ground", "baseplate", "mountain", "hill" },
+	Vegetasi = { "tree", "bush", "grass", "plant", "flower", "pohon", "leaf", "leaves" },
+	Kendaraan = { "vehicle", "car", "truck", "boat", "bike", "mobil", "motor" }, NPC = { "npc", "enemy", "mob", "boss" },
+	Spawn = { "spawn" }, Checkpoint = { "checkpoint", "stage" }, Batas = { "boundary", "barrier", "border", "invisiblewall", "invisible wall", "killbrick" },
+	Lingkungan = { "environment", "weather", "sky", "water" }, ["Bawah tanah"] = { "underground", "cave", "tunnel", "basement", "sewer" },
+	Dekorasi = { "decor", "prop", "lamp", "chair", "table", "fence", "rock", "sign" },
+}
+local ORDER = { "NPC", "Kendaraan", "Spawn", "Checkpoint", "Jembatan", "Bawah tanah", "Batas", "Vegetasi", "Jalan",
+	"Ruangan", "Bangunan", "Terrain", "Lingkungan", "Dekorasi" }
+local STRONG = { SpawnLocation = "Spawn", Terrain = "Terrain", VehicleSeat = "Kendaraan", Humanoid = "NPC",
+	Sky = "Lingkungan", Atmosphere = "Lingkungan", Clouds = "Lingkungan", ProximityPrompt = "Interaktif",
+	ClickDetector = "Interaktif", DragDetector = "Interaktif", Seat = "Interaktif" }
+local flags = {} -- key leluhur -> { hum = , car = , touch = }
+
+-- kata harus utuh/awal kata: "car" tidak cocok dengan "carpet"
+local function hasWord(text, word)
+	text = " " .. string.lower((string.gsub(text, "(%l)(%u)", "%1 %2"))) .. " "
+	return string.find(text, "[^%a]" .. word .. "s?[^%a]") ~= nil
+end
+
+local function classify(r)
+	if STRONG[r.class] then return STRONG[r.class], "HIGH" end
+	local f = flags[r.key]
+	if f and f.hum then return "NPC", "HIGH" end
+	if f and f.car then return "Kendaraan", "HIGH" end
+	if r.source ~= "Workspace" and r.source ~= "Lighting" then return "Lain-lain", "HIGH" end
+	local parent = string.match(r.key or "", "([^" .. SEP .. "]+)" .. SEP .. "[^" .. SEP .. "]*$") or ""
+	local extra = table.concat(r.cstags or {}, " ")
+	for k, v in pairs(r.attributes or {}) do extra = extra .. " " .. k .. " " .. tostring(v) end
+	local best, score = nil, 0
+	for _, cat in ipairs(ORDER) do
+		local n = 0
+		for _, text in ipairs({ r.name or "", parent, extra }) do
+			for _, w in ipairs(WORDS[cat]) do
+				if hasWord(text, w) then n = n + 1; break end
+			end
+		end
+		if n > score then best, score = cat, n end
+	end
+	local p = r.props or {}
+	if p.Transparency == 1 and p.CanCollide == true and p.Size then
+		local x, y, z = string.match(p.Size, "([%d%.]+), ([%d%.]+), ([%d%.]+)")
+		if x and math.max(tonumber(x), tonumber(y), tonumber(z)) > 50 then
+			if best == "Batas" then score = score + 1 elseif not best then best, score = "Batas", 1 end
+		end
+	end
+	if f and f.touch and not best then return "Interaktif", "MEDIUM" end
+	if best then return best, score >= 2 and "MEDIUM" or "LOW" end
+	return "UNKNOWN", "LOW"
+end
+
+local function entity(r)
+	if r.class ~= "Model" then return nil end
+	if r.source == "Character" or r.name == LP.Name and flags[r.key] and flags[r.key].hum then return "Karakter Pemain" end
+	local f = flags[r.key]
+	if f and f.car then return "Kendaraan" end
+	if f and f.hum then return "NPC" end
+	if f and f.part then return "Model Lingkungan" end
+	return "Model Tak Dikenal"
+end
+
+local flagCount = -1
+local function buildFlags()
+	if flagCount == #records then return end
+	flags = {}
+	for i, r in ipairs(records) do
+		local kind
+		if r.class == "Humanoid" then kind = "hum" elseif r.class == "VehicleSeat" then kind = "car"
+		elseif r.class == "ProximityPrompt" or r.class == "ClickDetector" then kind = "touch"
+		elseif r.class == "Part" or r.class == "MeshPart" or r.class == "UnionOperation" then kind = "part" end
+		if kind then
+			local key = r.key
+			-- Humanoid hanya menandai Model induk langsung; yang lain naik sampai di bawah root
+			repeat
+				key = string.match(key, "^(.*)" .. SEP .. "[^" .. SEP .. "]*$")
+				if not key or not string.find(key, SEP, 1, true) then break end
+				flags[key] = flags[key] or {}
+				flags[key][kind] = true
+			until kind == "hum" or kind == "touch"
+		end
+		if i % 3000 == 0 then task.wait() end
+	end
+	flagCount = #records
+end
+
+local baseView = viewRec
+viewRec = function(r)
+	buildFlags()
+	local t = baseView(r)
+	t.category, t.confidence = classify(r)
+	t.entity = entity(r)
+	t.status, t.zone, t.position, t.skippedProps = r.status, r.zone, r.pos, r.noprop
+	t.lastSeen, t.lastInspected, t.scanSession = r.seen, r.insp, r.sid
+	t.movedFrom, t.movedTo, t.verification = r.movedFrom, r.movedTo, r.err and "GAGAL: " .. r.err or "OK"
+	return t
+end
+
+-- records terurut menurut key, jadi keturunan sebuah key selalu berurutan
+local function childrenOf(key)
+	local prefix = key .. SEP
+	local lo, hi = 1, #records + 1
+	while lo < hi do
+		local mid = math.floor((lo + hi) / 2)
+		if records[mid].key < prefix then lo = mid + 1 else hi = mid end
+	end
+	local out = {}
+	while records[lo] and string.sub(records[lo].key, 1, #prefix) == prefix do
+		if not string.find(records[lo].key, SEP, #prefix + 1, true) then out[#out + 1] = records[lo] end
+		lo = lo + 1
+	end
+	return out
+end
+
+local T = { mode = "tree", key = nil, pick = nil, page = 1, items = {}, busy = false }
+local rows = {}
+local head = label("", UDim2.fromOffset(4, 30), UDim2.fromOffset(536, 18), treePage, MUTED, Enum.Font.Gotham, 10)
+head.RichText = false
+
+local function drawTree()
+	local per = 6
+	local pageCount = math.max(1, math.ceil(#T.items / per))
+	T.page = math.clamp(T.page, 1, pageCount)
+	for i = 1, per do
+		local it = T.items[(T.page - 1) * per + i]
+		rows[i].Visible = it ~= nil
+		if it then rows[i].Text = it.text end
+	end
+	head.Text = (T.key and pathOf({ key = T.key }) or T.pick or "(akar)") .. "   " .. #T.items .. " item, hal " .. T.page .. "/" .. pageCount
+end
+
+local function load()
+	if T.busy or loading then return end
+	T.busy = true
+	buildFlags()
+	local items = {}
+	if T.mode == "tree" then
+		local list = {}
+		if T.key then list = childrenOf(T.key)
+		else for _, n in ipairs(ROOTS) do if index[n] then list[#list + 1] = index[n] end end end
+		for _, r in ipairs(list) do
+			local cat, conf = classify(r)
+			items[#items + 1] = { rec = r, text = "  " .. r.name .. "  [" .. r.class .. "]  " .. cat .. " " .. conf }
+		end
+	else
+		local group = {}
+		for i, r in ipairs(records) do
+			local cat, conf
+			if T.mode == "cat" then
+				if r.source == "Workspace" or r.source == "Lighting" then cat, conf = classify(r) end
+			else
+				cat, conf = entity(r), ""
+			end
+			if cat then
+				if T.pick == cat then
+					items[#items + 1] = { rec = r, text = "  " .. r.name .. "  [" .. r.class .. "] " .. conf .. "  " .. pathOf(r) }
+				end
+				group[cat] = (group[cat] or 0) + 1
+			end
+			if i % 3000 == 0 then task.wait() end
+		end
+		if not T.pick then
+			for cat, n in pairs(group) do items[#items + 1] = { group = cat, text = "  " .. cat .. "  (" .. n .. ")" } end
+			table.sort(items, function(a, b) return a.text < b.text end)
+		end
+	end
+	T.items, T.busy = items, false
+	drawTree()
+end
+
+for i = 1, 6 do
+	rows[i] = button("", UDim2.fromOffset(0, 50 + (i - 1) * 28), UDim2.fromOffset(544, 26), treePage)
+	rows[i].TextXAlignment, rows[i].TextTruncate = Enum.TextXAlignment.Left, Enum.TextTruncate.AtEnd
+	rows[i].Visible = false
+	rows[i].Activated:Connect(function()
+		local it = T.items[(T.page - 1) * 6 + i]
+		if not it then return end
+		if it.group then T.pick, T.page = it.group, 1; load()
+		elseif #childrenOf(it.rec.key) > 0 then
+			-- dari kategori/entitas, masuk ke hierarki objek itu (struktur NPC dll.)
+			T.mode, T.key, T.pick, T.page = "tree", it.rec.key, nil, 1
+			load()
+		else showRec(it.rec) end
+	end)
+end
+for i, d in ipairs({ { "HIERARKI", "tree" }, { "KATEGORI", "cat" }, { "ENTITAS / NPC", "ent" } }) do
+	button(d[1], UDim2.fromOffset((i - 1) * 182, 0), UDim2.fromOffset(180, 26), treePage).Activated:Connect(function()
+		T.mode, T.key, T.pick, T.page = d[2], nil, nil, 1
+		load()
+	end)
+end
+local function foot(x, w, text, fn)
+	button(text, UDim2.fromOffset(x, 222), UDim2.fromOffset(w, 30), treePage).Activated:Connect(fn)
+end
+foot(0, 100, "NAIK", function()
+	if T.key then T.key = string.match(T.key, "^(.*)" .. SEP .. "[^" .. SEP .. "]*$") end
+	T.pick, T.page = nil, 1
+	load()
+end)
+foot(104, 100, "DETAIL", function() if T.key and index[T.key] then showRec(index[T.key]) end end)
+foot(208, 60, "<", function() T.page = T.page - 1; drawTree() end)
+foot(272, 60, ">", function() T.page = T.page + 1; drawTree() end)
+foot(336, 208, "INSPEKSI ULANG SEMUA", function()
+	for _, r in ipairs(records) do r.v = nil end
+	triggerScan()
+end)
+
+local alive = true
+gui.Destroying:Connect(function() alive = false; for _, c in ipairs(rmConns) do c:Disconnect() end
+	for _, c in ipairs(watchConns) do c:Disconnect() end
+	save() end)
+task.spawn(function()
+	local lastSave, idle, px, pz = os.clock(), 0, 0, 0
+	while alive and gui.Parent do
+		pcall(track)
+		if me and math.abs(me.x - px) + math.abs(me.z - pz) < 1 then idle = idle + 1 else idle = 0 end
+		if me then px, pz = me.x, me.z end
+		if main.Visible and mapPage.Visible then pcall(drawMap) end
+		if main.Visible and checkPage.Visible then pcall(drawCheck) end
+		local wrote = false
+		for key, r in pairs(V5.dirty) do
+			if index[key] == r then pending[#pending + 1] = r; wrote = true end
+			V5.dirty[key] = nil
+		end
+		if wrote then flushDB() end
+		if os.clock() - lastSave > 20 then save(); lastSave = os.clock() end
+		task.wait(idle > 6 and 1.5 or 0.5)
+	end
+end)
+task.spawn(function() -- scan pertama dengan mesin v5 setelah database selesai dimuat
+	while alive and (loading or scanning) do task.wait(0.5) end
+	if alive then triggerScan() end
+end)
+
+V5.api = { classify = classify, entity = entity, buildFlags = buildFlags, childrenOf = childrenOf, load = load, T = T,
+	setSize = setSize, zoneList = zoneList, history = history, track = track, pick = pick, draw = drawMap, check = drawCheck, report = report, data = data,
+	target = function() return target, targetInfo() end, zones = zones, save = save }
+end)()
